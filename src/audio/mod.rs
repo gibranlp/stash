@@ -1,5 +1,7 @@
 mod lyrics;
 mod decoder;
+mod equalizer;
+use equalizer::{Equalized, GainsControl};
 use lyrics::{clean_filename_title, fetch_lyrics_online, has_synced_timestamps, load_lyrics, non_empty_lyrics};
 
 use std::path::PathBuf;
@@ -22,6 +24,7 @@ pub enum AudioCommand {
     Stop,
     Shutdown,
     SetVolume(u32),
+    SetEqualizer(crate::equalizer::Gains),
     Seek(Duration),
 }
 
@@ -102,6 +105,7 @@ impl AudioEngine {
         }
 
         let state_clone = Arc::clone(&shared_state);
+        let equalizer = Arc::new(GainsControl::default());
         let stream_tx = command_tx.clone();
         thread::spawn(move || {
             // Si falla el dispositivo de audio, guardamos el error en el estado
@@ -205,7 +209,8 @@ impl AudioEngine {
                             // tags ni letras — eso lo jalamos en otro hilo
                             if let Some(ref s) = sink {
                                 s.set_volume(current_vol as f32 / 100.0);
-                                let vis_source = VisualizerSource::new(source.convert_samples::<f32>(), visualizer_tx.clone());
+                                let source = Equalized::new(source.convert_samples::<f32>(), Arc::clone(&equalizer));
+                                let vis_source = VisualizerSource::new(source, visualizer_tx.clone());
                                 s.append(vis_source);
                             }
 
@@ -381,6 +386,7 @@ impl AudioEngine {
                             match prepared {
                                 Ok((new_sink, source)) => {
                                     new_sink.set_volume(st.volume as f32 / 100.0);
+                                    let source = Equalized::new(source, Arc::clone(&equalizer));
                                     new_sink.append(VisualizerSource::new(source, visualizer_tx.clone()));
                                     sink = Some(new_sink);
                                     if let Some(ref mut radio) = st.radio {
@@ -446,6 +452,7 @@ impl AudioEngine {
                             st.visualizer_peaks.fill(0.0);
                             elapsed_millis = 0;
                         }
+                        AudioCommand::SetEqualizer(gains) => equalizer.set(gains),
                         AudioCommand::SetVolume(vol) => {
                             let mut st = state_clone.lock().unwrap();
                             st.volume = vol.min(100);
@@ -663,6 +670,10 @@ impl AudioEngine {
 
     pub fn stop(&self) {
         let _ = self.command_tx.send(AudioCommand::Stop);
+    }
+
+    pub fn set_equalizer(&self, gains: crate::equalizer::Gains) {
+        let _ = self.command_tx.send(AudioCommand::SetEqualizer(gains));
     }
 
     pub fn set_volume(&self, volume: u32) {

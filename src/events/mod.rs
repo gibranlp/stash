@@ -6,6 +6,7 @@ use crossterm::event::{self, Event as CrossEvent, KeyEvent};
 pub enum Event {
     Key(KeyEvent),
     Paste(String),
+    Resize,
     Tick,
     AudioFinished,
     MediaPlayPause,
@@ -33,6 +34,9 @@ pub fn spawn_event_handler(tx: std::sync::mpsc::Sender<Event>) {
                         }
                         Ok(CrossEvent::Paste(content)) => {
                             let _ = input_tx.send(Event::Paste(content));
+                        }
+                        Ok(CrossEvent::Resize(_, _)) => {
+                            let _ = input_tx.send(Event::Resize);
                         }
                         _ => {}
                     }

@@ -7,6 +7,8 @@ use crate::models::{RepeatMode, VisualizerMode};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub music_folders: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_library_tracks: Vec<PathBuf>,
     pub default_volume: u32,
     pub theme: String,
     pub show_hidden: bool,
@@ -50,6 +52,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             music_folders: vec!["~/Music".to_string()],
+            hidden_library_tracks: Vec::new(),
             default_volume: 75,
             theme: "default".to_string(),
             show_hidden: false,

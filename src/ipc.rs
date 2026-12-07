@@ -50,7 +50,7 @@ fn handle(app: &mut App, request: &Value) -> Result<Value, String> {
         native_action(app, request)?;
         return Ok(native_snapshot(app, request));
     }
-    if app.library.scan_state == ScanState::Idle { app.library.start_scan(&app.config.music_folders); }
+    if app.library.scan_state == ScanState::Idle { app.scan_library(); }
     app.library.poll_scan();
     let query = request["query"].as_str().unwrap_or("");
     match request["action"].as_str().unwrap_or("snapshot") {
@@ -69,13 +69,13 @@ fn handle(app: &mut App, request: &Value) -> Result<Value, String> {
         "next" => app.handle_event(Event::MediaNext),
         "previous" => app.handle_event(Event::MediaPrev),
         "volume" => { app.audio.set_volume(request["value"].as_u64().unwrap_or(75).min(100) as u32); },
-        "rescan" => app.library.start_scan(&app.config.music_folders),
+        "rescan" => app.scan_library(),
         "add_folder" => {
             let folder = crate::config::resolve_path(request["path"].as_str().ok_or("Enter a folder path")?);
             if !folder.is_dir() { return Err("Music folder does not exist".to_string()); }
             app.config.add_music_folder(&folder);
             app.config.save().map_err(|error| error.to_string())?;
-            app.library.start_scan(&app.config.music_folders);
+            app.scan_library();
         },
         _ => return Err("Unknown Stash request".to_string()),
     }
@@ -95,7 +95,7 @@ fn handle(app: &mut App, request: &Value) -> Result<Value, String> {
 pub fn run(server: Server) -> Result<(), Box<dyn std::error::Error>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut app = App::new(tx, None, None);
-    app.library.start_scan(&app.config.music_folders);
+    app.scan_library();
     while !app.should_quit {
         server.poll(&mut app);
         if app.should_quit { break; }
@@ -149,6 +149,11 @@ fn native_action(app: &mut App, request: &Value) -> Result<(), String> {
         "native-resume" => app.handle_event(Event::MediaPlay),
         "native-stop" => app.audio.stop(),
         "native-shutdown" => app.quit(),
+        "native-equalizer" => {
+            let gains: crate::equalizer::Gains = serde_json::from_value(request["gains"].clone())
+                .map_err(|error| error.to_string())?;
+            app.audio.set_equalizer(gains);
+        },
         "native-volume" => {
             let volume=request["value"].as_u64().unwrap_or(75).min(100) as u32;
             app.audio.set_volume(volume);app.config.default_volume=volume;
@@ -166,11 +171,23 @@ fn native_action(app: &mut App, request: &Value) -> Result<(), String> {
             state.visualizer_decay = request["decay"].as_f64().unwrap_or(0.88).clamp(0.0,1.0) as f32;
             app.config.repeat=state.repeat; app.config.shuffle=state.shuffle; app.config.visualizer_decay=state.visualizer_decay;
             drop(state);
-            if let Ok(folders) = serde_json::from_value::<Vec<String>>(request["folders"].clone())
+            let folders = serde_json::from_value(request["folders"].clone()).ok();
+            let hidden = serde_json::from_value::<Vec<PathBuf>>(request["hidden_library_tracks"].clone()).ok();
+            if let Some(folders) = folders
                 && folders != app.config.music_folders
             {
                 app.config.music_folders = folders;
-                app.library.start_scan(&app.config.music_folders);
+                app.restart_library_watcher();
+                app.scan_library();
+            }
+            if let Some(hidden) = hidden
+                && hidden != app.config.hidden_library_tracks
+            {
+                for path in &hidden {
+                    app.library.remove_track(path);
+                }
+                app.config.hidden_library_tracks = hidden;
+                app.scan_library();
             }
             app.config.save().map_err(|error|error.to_string())?;
         },
@@ -199,7 +216,8 @@ fn native_snapshot(app: &App, request: &Value) -> Value {
         "volume":state.volume,"elapsed":state.elapsed_secs,"elapsed_millis":state.elapsed_millis,"duration":state.duration_secs,
         "repeat":state.repeat,"shuffle":state.shuffle,"decay":state.visualizer_decay,"radio":radio,"lyrics":lyrics,
         "visualizer_data":state.visualizer_data,"visualizer_peaks":state.visualizer_peaks,"left_level":state.left_level,"right_level":state.right_level,
-        "device_error":state.device_error,"queue_version":version,"folders":app.config.music_folders});
+        "device_error":state.device_error,"queue_version":version,"folders":app.config.music_folders,
+        "hidden_library_tracks":app.config.hidden_library_tracks});
     if request["include_queue"].as_bool()==Some(true) && request["queue_version"].as_u64()!=Some(version) {
         result["queue"]=json!(app.queue.items);result["queue_index"]=json!(app.queue.current_index);result["shuffle_indices"]=json!(app.queue.shuffle_indices);
     }
@@ -240,6 +258,7 @@ pub fn remote_audio(rx: std::sync::mpsc::Receiver<crate::audio::AudioCommand>, s
             Ok(AudioCommand::Pause)=>json!({"action":"native-pause"}),
             Ok(AudioCommand::Resume)=>json!({"action":"native-resume"}),
             Ok(AudioCommand::Stop)=>json!({"action":"native-stop"}),
+            Ok(AudioCommand::SetEqualizer(gains)) => json!({"action":"native-equalizer","gains":gains}),
             Ok(AudioCommand::SetVolume(volume))=>json!({"action":"native-volume","value":volume}),
             Ok(AudioCommand::Seek(position))=>json!({"action":"native-seek","position":position.as_millis() as u64}),
             Ok(AudioCommand::StreamReady(_, _)) | Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>json!({"action":"state"}),
@@ -264,7 +283,7 @@ impl RemoteView {
         let mut view=Self { queue:app.queue.items.clone(),index:app.queue.current_index,shuffle_indices:app.queue.shuffle_indices.clone(),settings:Value::Null,version:None,last:std::time::Instant::now()-Duration::from_secs(1) };
         view.refresh(app)?;Ok(view)
     }
-    fn settings(app:&App)->Value { json!({"repeat":app.config.repeat,"shuffle":app.config.shuffle,"decay":app.config.visualizer_decay,"folders":app.config.music_folders}) }
+    fn settings(app:&App)->Value { json!({"repeat":app.config.repeat,"shuffle":app.config.shuffle,"decay":app.config.visualizer_decay,"folders":app.config.music_folders,"hidden_library_tracks":app.config.hidden_library_tracks}) }
     pub fn poll(&mut self, app:&mut App) {
         if self.last.elapsed()<Duration::from_millis(100) { return; }
         if (self.queue != app.queue.items
@@ -292,7 +311,24 @@ impl RemoteView {
         app.config.repeat=serde_json::from_value(snapshot["repeat"].clone()).unwrap_or_default();
         app.config.shuffle=snapshot["shuffle"].as_bool().unwrap_or(false);
         app.config.visualizer_decay=snapshot["decay"].as_f64().unwrap_or(0.88) as f32;
-        app.config.music_folders=serde_json::from_value(snapshot["folders"].clone()).unwrap_or_default();
+        let folders = serde_json::from_value(snapshot["folders"].clone())?;
+        let hidden = snapshot.get("hidden_library_tracks")
+            .map(|paths| serde_json::from_value::<Vec<PathBuf>>(paths.clone())).transpose()?;
+        let folders_changed = folders != app.config.music_folders;
+        let hidden_changed = hidden.as_ref().is_some_and(|paths| *paths != app.config.hidden_library_tracks);
+        if folders_changed {
+            app.config.music_folders = folders;
+            app.restart_library_watcher();
+        }
+        if let Some(hidden) = hidden.filter(|_| hidden_changed) {
+            for path in &hidden {
+                app.library.remove_track(path);
+            }
+            app.config.hidden_library_tracks = hidden;
+        }
+        if folders_changed || hidden_changed {
+            app.scan_library();
+        }
         apply_audio(&mut app.audio.shared_state.lock().unwrap(),&snapshot);
         if snapshot.get("queue").is_some() { app.sync_queue_selection(); }
         self.version=snapshot["queue_version"].as_u64();self.queue=app.queue.items.clone();self.index=app.queue.current_index;self.shuffle_indices=app.queue.shuffle_indices.clone();

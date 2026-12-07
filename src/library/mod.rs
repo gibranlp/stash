@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -71,10 +72,36 @@ pub const SMART_PLAYLISTS: &[&str] = &[
     "By Artist",
     "By Album",
     "Stats",
+    DUPLICATED_PLAYLIST,
 ];
 
-pub fn is_smart_playlist(name: &str) -> bool {
-    SMART_PLAYLISTS.contains(&name)
+pub const DUPLICATED_PLAYLIST: &str = "Duplicated";
+
+fn duplicate_track_indices(tracks: &[LibraryTrack]) -> Vec<usize> {
+    fn normalize(value: &str) -> String {
+        value.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    }
+
+    let mut candidates: Vec<_> = tracks.iter().enumerate().filter_map(|(index, track)| {
+        let duration = track.duration_secs.filter(|duration| *duration > 0)?;
+        let title = normalize(track.title.as_deref()?);
+        if title.is_empty() {
+            return None;
+        }
+        let artist = normalize(track.artist.as_deref().unwrap_or_default());
+        Some((title, artist, duration, &track.path, index))
+    }).collect();
+    candidates.sort_unstable();
+
+    let similar = |left: &(String, String, u64, &PathBuf, usize),
+                   right: &(String, String, u64, &PathBuf, usize)| {
+        left.0 == right.0 && left.1 == right.1 && left.2.abs_diff(right.2) <= 2
+    };
+    candidates.iter().enumerate().filter_map(|(index, candidate)| {
+        let has_previous = index > 0 && similar(&candidates[index - 1], candidate);
+        let has_next = candidates.get(index + 1).is_some_and(|next| similar(candidate, next));
+        (has_previous || has_next).then_some(candidate.4)
+    }).collect()
 }
 
 pub const TAG_FIELD_NAMES: [&str; 6] = ["Title", "Artist", "Album", "Track #", "Year", "Genre"];
@@ -171,6 +198,7 @@ pub struct LibraryState {
     pub scan_state: ScanState,
     pub pending_scan: Option<Arc<Mutex<Option<Vec<LibraryTrack>>>>>,
     pub sort: LibrarySort,
+    duplicates: OnceCell<Vec<usize>>,
 }
 
 impl LibraryState {
@@ -186,10 +214,21 @@ impl LibraryState {
             scan_state: ScanState::Idle,
             pending_scan: None,
             sort: LibrarySort::Default,
+            duplicates: OnceCell::new(),
         }
     }
 
-    pub fn start_scan(&mut self, music_folders: &[String]) {
+    pub fn invalidate_duplicates(&mut self) {
+        self.duplicates.take();
+    }
+
+    pub fn remove_track(&mut self, path: &Path) {
+        self.tracks.retain(|track| track.path != path);
+        self.selected_tracks.remove(path);
+        self.invalidate_duplicates();
+    }
+
+    pub fn start_scan(&mut self, music_folders: &[String], hidden_tracks: &[PathBuf]) {
         let folders: Vec<PathBuf> = music_folders
             .iter()
             .map(|s| resolve_path(s))
@@ -197,6 +236,11 @@ impl LibraryState {
             .collect();
 
         if folders.is_empty() {
+            self.tracks.clear();
+            self.selected_tracks.clear();
+            self.pending_scan = None;
+            self.invalidate_duplicates();
+            self.track_index = 0;
             self.scan_state = ScanState::Done;
             return;
         }
@@ -205,7 +249,9 @@ impl LibraryState {
         let slot: Arc<Mutex<Option<Vec<LibraryTrack>>>> = Arc::new(Mutex::new(None));
         self.pending_scan = Some(slot.clone());
 
+        let hidden_tracks: HashSet<_> = hidden_tracks.iter().cloned().collect();
         thread::spawn(move || {
+            let mut seen = HashSet::new();
             let mut cache = load_cache();
             let mut new_cache: CacheMap = HashMap::new();
             let mut found: Vec<LibraryTrack> = Vec::new();
@@ -219,6 +265,9 @@ impl LibraryState {
                 {
                     let path = entry.path();
                     if !path.is_file() || !matches_audio_extension(path) {
+                        continue;
+                    }
+                    if hidden_tracks.contains(path) || !seen.insert(path.to_path_buf()) {
                         continue;
                     }
                     let path_buf = path.to_path_buf();
@@ -287,6 +336,7 @@ impl LibraryState {
             .and_then(|slot| slot.lock().unwrap().take());
         if let Some(tracks) = result {
             self.tracks = tracks;
+            self.invalidate_duplicates();
             self.scan_state = ScanState::Done;
             self.pending_scan = None;
             self.track_index = 0;
@@ -308,18 +358,24 @@ impl LibraryState {
         result
     }
 
+    pub fn smart_playlist_name(index: usize, collections: &Collections) -> Option<&'static str> {
+        index.checked_sub(1 + collections.collections.len())
+            .and_then(|index| SMART_PLAYLISTS.get(index).copied())
+    }
+
     // Returns tracks visible in the tracks pane, filtered by playlist and query.
     // Pass an empty string for query when no filter is active.
     pub fn visible_tracks<'a>(&'a self, collections: &'a Collections, query: &str, stats: &ListenStats) -> Vec<&'a LibraryTrack> {
         let names = Self::playlist_names(collections);
-        let playlist_name = names.get(self.playlist_index).cloned();
+        let playlist_name = names.get(self.playlist_index);
+        let smart = Self::smart_playlist_name(self.playlist_index, collections);
 
         let base: Vec<&LibraryTrack> = if self.playlist_index == 0 {
             self.tracks.iter().collect()
-        } else if let Some(ref playlist_name) = playlist_name {
-            match playlist_name.as_str() {
+        } else if let Some(smart) = smart {
+            match smart {
                 "Most Played" | "Top 100" => {
-                    let limit = if playlist_name == "Top 100" { 100 } else { usize::MAX };
+                    let limit = if smart == "Top 100" { 100 } else { usize::MAX };
                     let mut result: Vec<&LibraryTrack> = self.tracks.iter()
                         .filter(|t| stats.tracks.get(&t.path).map(|s| s.play_count > 0).unwrap_or(false))
                         .collect();
@@ -362,16 +418,13 @@ impl LibraryState {
                     result.sort_by_cached_key(|t| (t.album.as_deref().unwrap_or("").to_lowercase(), t.track.unwrap_or(u32::MAX)));
                     result
                 }
-                "Stats" => Vec::new(),
-                _ => {
-                    if let Some(paths) = collections.collections.get(playlist_name.as_str()) {
-                        let path_set: std::collections::HashSet<&PathBuf> = paths.iter().collect();
-                        self.tracks.iter().filter(|t| path_set.contains(&t.path)).collect()
-                    } else {
-                        Vec::new()
-                    }
-                }
+                DUPLICATED_PLAYLIST => self.duplicates.get_or_init(|| duplicate_track_indices(&self.tracks))
+                    .iter().map(|&index| &self.tracks[index]).collect(),
+                _ => Vec::new(),
             }
+        } else if let Some(paths) = playlist_name.and_then(|name| collections.collections.get(name)) {
+            let path_set: HashSet<&PathBuf> = paths.iter().collect();
+            self.tracks.iter().filter(|t| path_set.contains(&t.path)).collect()
         } else {
             Vec::new()
         };
@@ -399,10 +452,9 @@ impl LibraryState {
 
         // Apply user sort; skip for smart playlists that own their sort order
         let keep_smart_sort = matches!(
-            playlist_name.as_deref().unwrap_or(""),
-            "Most Played" | "Top 100" | "Most Skipped"
+            smart,
+            Some("Most Played" | "Top 100" | "Most Skipped" | DUPLICATED_PLAYLIST)
         );
-        let _ = &playlist_name; // used above
         if !keep_smart_sort && self.sort != LibrarySort::Default {
             let key = |s: Option<&str>| s.map(|v| v.to_lowercase()).unwrap_or_else(|| "\u{FFFF}".to_string());
             match self.sort {
@@ -798,6 +850,42 @@ fn apply_tag_fields(tag: &mut lofty::tag::Tag, editor: &TagEditorState) {
 #[cfg(test)]
 mod sorting_tests {
     use super::*;
+    #[test]
+    fn duplicates_match_normalized_tags_and_duration_before_filtering() {
+        let mut library = LibraryState::new();
+        let track = |path: &str, title: &str, artist: &str, duration_secs| LibraryTrack {
+            path: path.into(),
+            title: Some(title.into()),
+            artist: Some(artist.into()),
+            album: None,
+            track: None,
+            year: None,
+            genre: None,
+            duration_secs,
+        };
+        library.tracks = vec![
+            track("copy.flac", " Night  Drive ", "AN ARTIST", Some(182)),
+            track("different filename.mp3", "night drive", "An Artist", Some(180)),
+            track("long version.mp3", "night drive", "An Artist", Some(201)),
+            track("cover.mp3", "night drive", "Another Artist", Some(180)),
+            track("different song.mp3", "New Song", "An Artist", Some(180)),
+            track("missing-duration.mp3", "night drive", "An Artist", None),
+        ];
+        let mut collections = Collections::default();
+        collections.collections.insert(DUPLICATED_PLAYLIST.into(), vec!["cover.mp3".into()]);
+        let stats = ListenStats::default();
+        library.playlist_index = 1;
+        assert_eq!(library.visible_tracks(&collections, "", &stats)[0].path, Path::new("cover.mp3"));
+        library.playlist_index = LibraryState::playlist_names(&collections).len() - 1;
+        library.sort = LibrarySort::Album;
+        let paths: Vec<_> = library.visible_tracks(&collections, "", &stats).into_iter()
+            .map(|track| track.path.as_path()).collect();
+        assert_eq!(paths, [Path::new("different filename.mp3"), Path::new("copy.flac")]);
+        assert_eq!(library.visible_tracks(&collections, "copy.flac", &stats).len(), 1);
+        library.remove_track(Path::new("copy.flac"));
+        assert!(library.visible_tracks(&collections, "", &stats).is_empty());
+    }
+
     #[test]
     fn cached_sort_keys_preserve_case_insensitive_order_and_missing_values() {
         let mut library = LibraryState::new();

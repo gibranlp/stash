@@ -8,7 +8,7 @@ use crate::collections::Collections;
 use crate::config::{AppConfig, resolve_path};
 use crate::discord::DiscordPresence;
 use crate::events::Event;
-use crate::library::{LibraryState, LibraryPanel, LibraryTrack, ScanState, TagEditorState, BulkTagEditorState, write_tags, write_bulk_tag_to_path, is_smart_playlist, start_library_watcher};
+use crate::library::{LibraryState, LibraryPanel, LibraryTrack, ScanState, TagEditorState, BulkTagEditorState, write_tags, write_bulk_tag_to_path, DUPLICATED_PLAYLIST, start_library_watcher};
 use crate::models::{PlaybackStatus, RepeatMode, VisualizerMode};
 use crate::queue::PlaybackQueue;
 use crate::radio::STATIONS;
@@ -25,6 +25,31 @@ use lofty::probe::Probe;
 use notify::RecommendedWatcher;
 
 use crate::preview::{PreviewLoader, LatestLoader, GraphicsRequest, GraphicsProtocol};
+
+#[cfg(target_os = "linux")]
+pub const LIBRARY_REMOVE_FILE_ACTION: &str = "[t] Move file to Trash";
+#[cfg(not(target_os = "linux"))]
+pub const LIBRARY_REMOVE_FILE_ACTION: &str = "[t] Permanently delete file";
+
+#[cfg(target_os = "linux")]
+const LIBRARY_FILE_REMOVED: &str = "File moved to Trash";
+#[cfg(not(target_os = "linux"))]
+const LIBRARY_FILE_REMOVED: &str = "File permanently deleted";
+
+fn trash_library_file(path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(std::fs::symlink_metadata(path)?.is_file(), "The path is no longer a regular file");
+
+    #[cfg(target_os = "linux")]
+    {
+        let output = std::process::Command::new("gio").args(["trash", "--"]).arg(path).output()?;
+        anyhow::ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    std::fs::remove_file(path)?;
+
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppScreen {
@@ -99,11 +124,7 @@ impl DestBrowserState {
                         }
             }
         }
-        dirs.sort_by(|a, b| {
-            let a_name = a.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-            let b_name = b.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-            a_name.cmp(&b_name)
-        });
+        crate::sorting::sort_paths(&mut dirs);
         dirs
     }
 
@@ -185,6 +206,8 @@ impl DestBrowserState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
+    Equalizer,
+    SaveEqualizerPreset,
     Normal,
     Search,
     CreateCollection,
@@ -192,12 +215,14 @@ pub enum InputMode {
     CopyPath,
     MovePath,
     ConfirmDelete,
+    RemoveLibraryTrack,
     Rename,
     CreateFolder,
     TagEdit,
     BulkTagEdit,
     ConfirmDeletePlaylist,
     ManageMusicFolders,
+    AddMusicFolder,
     ConfirmUpdate,
 }
 
@@ -242,6 +267,10 @@ pub struct App {
     pub input_value: String,
     pub input_cursor: usize,
     pub show_help: bool,
+    pub equalizer: crate::equalizer::Settings,
+    pub equalizer_band: usize,
+    pub equalizer_preset: usize,
+    pub equalizer_message: Option<String>,
     pub help_scroll: u16,
     pub should_quit: bool,
     pub selected_add_collection_index: usize,
@@ -312,6 +341,7 @@ pub struct App {
     // Set when the user accepts an update; main installs it after the TUI closes.
     pub pending_update: Option<crate::updater::Release>,
     pub manage_folders_index: usize,
+    pub pending_library_removal: Option<PathBuf>,
     pub notification: Option<(String, u8)>,  // (message, ticks_remaining at 50ms each)
     pub library_track_list_state: ListState,
     pub bulk_tag_progress: Option<Arc<Mutex<BulkTagProgress>>>,
@@ -519,10 +549,30 @@ impl App {
             c
         };
 
-        let _ = cmd
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // La aplicación externa necesita su propia sesión para seguir abierta al cerrar la terminal de Stash.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        if let Ok(mut child) = cmd
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
 
     pub fn new(event_tx: std::sync::mpsc::Sender<Event>, initial_path: Option<PathBuf>, picker: Option<ratatui_image::picker::Picker>) -> Self {
@@ -551,6 +601,10 @@ impl App {
 
         let browser = BrowserState::new(starting_dir, config.show_hidden);
         let audio = AudioEngine::new(event_tx.clone(), config.default_volume, config.repeat, config.shuffle, config.visualizer_decay);
+        let equalizer = crate::equalizer::Settings::load();
+        if !crate::shared_player_client() {
+            audio.set_equalizer(equalizer.output_gains());
+        }
         let queue = PlaybackQueue::new();
         let collections = Collections::load();
         let search = SearchState::new();
@@ -631,6 +685,10 @@ impl App {
             input_value: String::new(),
             input_cursor: 0,
             show_help: false,
+            equalizer,
+            equalizer_band: 0,
+            equalizer_preset: 0,
+            equalizer_message: None,
             help_scroll: 0,
             should_quit: false,
             selected_add_collection_index: 0,
@@ -706,6 +764,7 @@ impl App {
             prompted_update: std::env::var(crate::updater::FAILED_ENV).ok(),
             pending_update: None,
             manage_folders_index: 0,
+            pending_library_removal: None,
             notification: std::env::var(crate::updater::UPDATED_ENV).ok()
                 .map(|version| (format!("Updated to {version}"), 200)),
             library_track_list_state: ListState::default(),
@@ -749,7 +808,11 @@ impl App {
         }
     }
 
-    fn restart_library_watcher(&mut self) {
+    pub fn scan_library(&mut self) {
+        self.library.start_scan(&self.config.music_folders, &self.config.hidden_library_tracks);
+    }
+
+    pub fn restart_library_watcher(&mut self) {
         self._library_watcher = start_library_watcher(&self.config.music_folders, self.event_tx.clone());
     }
 
@@ -860,10 +923,35 @@ impl App {
         self.browser.file_index = 0;
     }
 
+    fn resize_previews(&mut self) {
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        let Ok(window) = crossterm::terminal::window_size() else {
+            return;
+        };
+        let Some(cell_size) = crate::preview::terminal_cell_size(&window) else {
+            return;
+        };
+        if picker.font_size == cell_size {
+            return;
+        }
+
+        picker.font_size = cell_size;
+        self.image_graphics.request(None);
+        self.image_graphics_request = None;
+        self.current_image_protocol = None;
+        self.cover_graphics.request(None);
+        self.cover_graphics_request = None;
+        self.current_cover_protocol = None;
+        self.cover_frame_pending = false;
+    }
+
     pub fn handle_event(&mut self, event: Event) {
         match event {
             Event::Key(key) => self.handle_key(key),
             Event::Paste(content) => self.handle_paste(content),
+            Event::Resize => self.resize_previews(),
             Event::Tick => {
                 self.search.poll();
                 self.podcasts.poll();
@@ -1019,7 +1107,7 @@ impl App {
                     && std::time::Instant::now() >= deadline {
                         if self.library.scan_state != ScanState::Scanning {
                             self.library_rescan_after = None;
-                            self.library.start_scan(&self.config.music_folders);
+                            self.scan_library();
                         } else {
                             self.library_rescan_after = Some(
                                 std::time::Instant::now() + std::time::Duration::from_millis(500)
@@ -1279,12 +1367,15 @@ impl App {
 
         match self.input_mode {
             InputMode::Normal => self.handle_normal_key(key),
+            InputMode::Equalizer => self.handle_equalizer_key(key),
+            InputMode::SaveEqualizerPreset => self.handle_save_equalizer_preset_key(key),
             InputMode::Search => self.handle_search_key(key),
             InputMode::CreateCollection => self.handle_create_collection_key(key),
             InputMode::AddToCollectionList => self.handle_add_to_collection_list_key(key),
             InputMode::CopyPath => self.handle_dest_browser_key(key),
-            InputMode::MovePath => self.handle_dest_browser_key(key),
+            InputMode::MovePath | InputMode::AddMusicFolder => self.handle_dest_browser_key(key),
             InputMode::ConfirmDelete => self.handle_confirm_delete_key(key),
+            InputMode::RemoveLibraryTrack => self.handle_library_removal_key(key),
             InputMode::Rename => self.handle_rename_key(key),
             InputMode::CreateFolder => self.handle_create_folder_key(key),
             InputMode::TagEdit => self.handle_tag_edit_key(key),
@@ -1318,12 +1409,19 @@ impl App {
                 AppScreen::Queue => { self.queue_selected_index = 0; self.sync_queue_selection(); }
                 AppScreen::Radio => self.sync_radio_selection(),
                 AppScreen::Podcasts => self.podcasts.open(),
-                AppScreen::Library if self.library.scan_state == ScanState::Idle => self.library.start_scan(&self.config.music_folders),
+                AppScreen::Library if self.library.scan_state == ScanState::Idle => self.scan_library(),
                 _ => {}
             }
             return;
         }
 
+        if self.screen == AppScreen::Queue && key.code == KeyCode::Char('e') && key.modifiers.is_empty() {
+            self.equalizer = crate::equalizer::Settings::load();
+            self.equalizer_preset = self.equalizer.presets().position(|(_, gains)| gains == self.equalizer.gains).unwrap_or(0);
+            self.equalizer_message = None;
+            self.input_mode = InputMode::Equalizer;
+            return;
+        }
         if self.screen == AppScreen::Queue && self.handle_queue_selection_key(key) { return; }
         if self.shows_player() && self.handle_shared_playback_key(key) { return; }
 
@@ -1739,7 +1837,7 @@ impl App {
                             audio_paths.push(p.clone());
                         }
                     }
-                    audio_paths.sort();
+                    crate::sorting::sort_paths(&mut audio_paths);
                     self.queue.add_many(audio_paths);
                     self.browser.clear_selections();
                 } else if self.screen == AppScreen::Browser {
@@ -1765,7 +1863,7 @@ impl App {
                                         }
                                     }
                                     if !paths.is_empty() {
-                                        paths.sort();
+                                        crate::sorting::sort_paths(&mut paths);
                                         self.queue.add_many(paths);
                                         self.sync_queue_selection();
                                     }
@@ -1802,7 +1900,7 @@ impl App {
                                 audio_paths.push(p.clone());
                             }
                         }
-                        audio_paths.sort();
+                        crate::sorting::sort_paths(&mut audio_paths);
                         self.library_pending_add_paths = audio_paths;
                         self.selected_add_collection_index = 0;
                         self.input_mode = InputMode::AddToCollectionList;
@@ -1830,7 +1928,7 @@ impl App {
                                     }
                                 }
                                 if !paths.is_empty() {
-                                    paths.sort();
+                                    crate::sorting::sort_paths(&mut paths);
                                     self.library_pending_add_paths = paths;
                                     self.selected_add_collection_index = 0;
                                     self.input_mode = InputMode::AddToCollectionList;
@@ -1949,12 +2047,7 @@ impl App {
                     && let Some(item) = self.browser.files.get(self.browser.file_index)
                         && item.is_dir {
                             let path = item.path.clone();
-                            if self.config.add_music_folder(&path) {
-                                self.library.start_scan(&self.config.music_folders);
-                                self.notification = Some(("Added to Library — scanning now".to_string(), 50));
-                            } else {
-                                self.notification = Some(("Already in Library".to_string(), 50));
-                            }
+                            self.add_library_folder(&path);
                         }
             }
             KeyCode::Char('M') => {
@@ -2140,6 +2233,85 @@ impl App {
         self.input_value = value;
     }
 
+    fn handle_equalizer_key(&mut self, key: KeyEvent) {
+        use crate::equalizer::{BANDS, MAX_GAIN};
+        let presets = self.equalizer.preset_count();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('e') => self.input_mode = InputMode::Normal,
+            KeyCode::Up => self.equalizer_band = self.equalizer_band.saturating_sub(1),
+            KeyCode::Down => self.equalizer_band = (self.equalizer_band + 1).min(BANDS.len() - 1),
+            KeyCode::Tab => self.equalizer_preset = (self.equalizer_preset + 1) % presets,
+            KeyCode::BackTab => self.equalizer_preset = (self.equalizer_preset + presets - 1) % presets,
+            KeyCode::Left | KeyCode::Right => {
+                let change = if key.code == KeyCode::Right { 1 } else { -1 };
+                let gain = &mut self.equalizer.gains[self.equalizer_band];
+                let updated = (*gain + change).clamp(-MAX_GAIN, MAX_GAIN);
+                if updated != *gain {
+                    *gain = updated;
+                    self.apply_equalizer();
+                }
+            }
+            KeyCode::Enter => {
+                let gains = self.equalizer.presets().nth(self.equalizer_preset).map(|(_, gains)| gains);
+                if let Some(gains) = gains {
+                    self.equalizer.gains = gains;
+                    self.equalizer.enabled = true;
+                    self.apply_equalizer();
+                }
+            }
+            KeyCode::Char('b') => {
+                self.equalizer.enabled = !self.equalizer.enabled;
+                self.apply_equalizer();
+            }
+            KeyCode::Char('s') => {
+                self.input_clear();
+                self.equalizer_message = None;
+                self.input_mode = InputMode::SaveEqualizerPreset;
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_equalizer(&mut self) {
+        self.audio.set_equalizer(self.equalizer.output_gains());
+        self.equalizer_message = self.equalizer.save().err().map(|error| format!("Could not save equalizer: {error}"));
+    }
+
+    fn handle_save_equalizer_preset_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.input_clear();
+                self.equalizer_message = None;
+                self.input_mode = InputMode::Equalizer;
+            }
+            KeyCode::Enter => {
+                let mut settings = self.equalizer.clone();
+                let result = settings.save_preset(&self.input_value).map_err(str::to_owned)
+                    .and_then(|index| settings.save().map(|()| index).map_err(|error| error.to_string()));
+                match result {
+                    Ok(index) => {
+                        self.equalizer = settings;
+                        self.equalizer_preset = index;
+                        self.equalizer_message = Some(format!("Saved preset: {}", self.input_value.trim()));
+                        self.input_clear();
+                        self.input_mode = InputMode::Equalizer;
+                    }
+                    Err(error) => self.equalizer_message = Some(error),
+                }
+            }
+            KeyCode::Left => self.input_move_left(),
+            KeyCode::Right => self.input_move_right(),
+            KeyCode::Home => self.input_cursor = 0,
+            KeyCode::End => self.input_cursor = self.input_value.chars().count(),
+            KeyCode::Backspace => self.input_delete_before_cursor(),
+            KeyCode::Delete => self.input_delete_after_cursor(),
+            KeyCode::Char(character) if !character.is_control()
+                && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+                && self.input_value.chars().count() < 40 => self.input_insert_char(character),
+            _ => {}
+        }
+    }
+
     fn handle_rename_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Enter => {
@@ -2227,7 +2399,7 @@ impl App {
         }
         if added {
             self.restart_library_watcher();
-            self.library.start_scan(&self.config.music_folders);
+            self.scan_library();
             self.notification = Some(("Added to library — scanning now".to_string(), 60));
         }
     }
@@ -2313,11 +2485,62 @@ impl App {
         }
     }
 
+    fn open_music_folder_picker(&mut self) {
+        let home = dirs::home_dir();
+        let music = dirs::audio_dir().filter(|path| path.is_dir());
+        let start_dir = music.clone().or_else(|| home.clone())
+            .unwrap_or_else(|| self.browser.current_dir.clone());
+        let mut quick_paths = Vec::new();
+        if let Some(path) = music {
+            quick_paths.push(("Music".to_owned(), path));
+        }
+        if let Some(path) = home {
+            quick_paths.push(("Home".to_owned(), path));
+        }
+        quick_paths.extend(self.build_quick_paths());
+        let mut picker = DestBrowserState::new(start_dir.clone(), quick_paths, false);
+        picker.focus = DestBrowserFocus::Dirs;
+        picker.navigate_to(start_dir);
+        self.dest_browser = Some(picker);
+        self.input_mode = InputMode::AddMusicFolder;
+    }
+
+    fn add_library_folder(&mut self, path: &PathBuf) {
+        let message = if !path.is_dir() {
+            "Folder is unavailable"
+        } else if self.config.add_music_folder(path) {
+            self.restart_library_watcher();
+            self.scan_library();
+            "Added to Library — scanning now"
+        } else {
+            "Already in Library"
+        };
+        self.notification = Some((message.to_owned(), 50));
+    }
+
     fn handle_dest_browser_key(&mut self, key: KeyEvent) {
+        let adding_folder = self.input_mode == InputMode::AddMusicFolder;
         match key.code {
             KeyCode::Esc => {
                 self.dest_browser = None;
                 self.input_mode = InputMode::Normal;
+            }
+            KeyCode::Enter if adding_folder => {
+                if let Some(picker) = &self.dest_browser
+                    && picker.focus == DestBrowserFocus::Dirs
+                    && !picker.loading
+                {
+                    let path = if picker.dir_index == 0 {
+                        picker.current_dir.clone()
+                    } else {
+                        picker.dirs[picker.dir_index - 1].clone()
+                    };
+                    self.dest_browser = None;
+                    self.input_mode = InputMode::Normal;
+                    self.add_library_folder(&path);
+                } else if self.dest_browser.as_ref().is_some_and(|picker| picker.focus == DestBrowserFocus::Quick) {
+                    self.dest_browser_quick_key(key);
+                }
             }
             KeyCode::Tab => {
                 if let Some(ref mut db) = self.dest_browser {
@@ -2327,7 +2550,7 @@ impl App {
                     };
                 }
             }
-            KeyCode::Char('c') | KeyCode::Char('C') => {
+            KeyCode::Char('c') | KeyCode::Char('C') if !adding_folder => {
                 if let Some(ref db) = self.dest_browser {
                     let dest = db.current_dir.clone();
                     let is_move = db.is_move;
@@ -2687,7 +2910,7 @@ impl App {
             .filter(|entry| entry.file_type().is_file() && matches_audio_extension(entry.path()))
             .map(|entry| entry.into_path())
             .collect();
-        paths.sort();
+        crate::sorting::sort_paths(&mut paths);
         if paths.is_empty() {
             self.notification = Some(("No music found in this folder or its subfolders".into(), 60));
             return;
@@ -3577,6 +3800,13 @@ impl App {
         }
 
         match self.input_mode {
+            InputMode::Equalizer => {}
+            InputMode::SaveEqualizerPreset => {
+                let remaining = 40_usize.saturating_sub(self.input_value.chars().count());
+                for character in content.chars().filter(|character| !character.is_control()).take(remaining) {
+                    self.input_insert_char(character);
+                }
+            }
             InputMode::CreateCollection
             | InputMode::AddToCollectionList
             | InputMode::Search
@@ -3585,7 +3815,7 @@ impl App {
                 self.input_value.push_str(&content);
             }
             InputMode::CopyPath
-            | InputMode::MovePath => {
+            | InputMode::MovePath | InputMode::AddMusicFolder | InputMode::RemoveLibraryTrack => {
             }
             InputMode::Normal
             | InputMode::ConfirmDelete
@@ -4341,10 +4571,17 @@ impl App {
                     let names = LibraryState::playlist_names(&self.collections);
                     if self.library.playlist_index > 0
                         && let Some(name) = names.get(self.library.playlist_index).cloned()
-                            && !is_smart_playlist(&name) {
+                            && LibraryState::smart_playlist_name(self.library.playlist_index, &self.collections).is_none() {
                                 self.pending_delete_playlist = Some(name);
                                 self.input_mode = InputMode::ConfirmDeletePlaylist;
                             }
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete if self.library.focused_panel == LibraryPanel::Tracks => {
+                let visible = self.library.visible_tracks(&self.collections, &filter_query, &self.stats);
+                if let Some(track) = visible.get(self.library.track_index) {
+                    self.pending_library_removal = Some(track.path.clone());
+                    self.input_mode = InputMode::RemoveLibraryTrack;
                 }
             }
             KeyCode::Char('x') => {
@@ -4352,16 +4589,18 @@ impl App {
                     self.library_remove_from_playlist();
                 }
             }
-            KeyCode::Char('o') | KeyCode::Char('s') => {
+            KeyCode::Char('o') | KeyCode::Char('s')
+                if LibraryState::smart_playlist_name(self.library.playlist_index, &self.collections) != Some(DUPLICATED_PLAYLIST) => {
                 self.library.sort = self.library.sort.next();
                 self.library.track_index = 0;
             }
             KeyCode::Char('R') => {
                 if self.library.scan_state != ScanState::Scanning {
-                    self.library.start_scan(&self.config.music_folders);
+                    self.scan_library();
                     self.notification = Some(("Library scan started".to_string(), 40));
                 }
             }
+            KeyCode::Char('A') => self.open_music_folder_picker(),
             KeyCode::Char('F') => {
                 self.manage_folders_index = 0;
                 self.input_mode = InputMode::ManageMusicFolders;
@@ -4610,6 +4849,7 @@ impl App {
             }
         }
 
+        self.library.invalidate_duplicates();
         let err_count = progress.total - progress.ok_count;
         let msg = if let Some(ref first_error) = progress.first_error {
             if progress.ok_count > 0 {
@@ -4654,8 +4894,56 @@ impl App {
                     t.track = new_track;
                     t.year = new_year;
                     t.genre = if new_genre.is_empty() { None } else { Some(new_genre) };
+                    self.library.invalidate_duplicates();
                 }
             }
+    }
+
+    fn handle_library_removal_key(&mut self, key: KeyEvent) {
+        let remove_file = match key.code {
+            KeyCode::Char('h') => false,
+            KeyCode::Char('t') => true,
+            KeyCode::Esc => {
+                self.pending_library_removal = None;
+                self.input_mode = InputMode::Normal;
+                return;
+            }
+            _ => return,
+        };
+        let Some(path) = self.pending_library_removal.take() else {
+            self.input_mode = InputMode::Normal;
+            return;
+        };
+        self.input_mode = InputMode::Normal;
+
+        let result = if remove_file {
+            trash_library_file(&path)
+        } else {
+            let mut config = self.config.clone();
+            if !config.hidden_library_tracks.contains(&path) {
+                config.hidden_library_tracks.push(path.clone());
+            }
+            config.save().map(|()| self.config = config)
+        };
+        if let Err(error) = result {
+            self.notification = Some((format!("Could not remove track: {error}"), 100));
+            return;
+        }
+
+        if remove_file {
+            if let Some(index) = self.queue.items.iter().position(|item| *item == path) {
+                self.remove_queue_item(index);
+            }
+            self.queue_selected_paths.remove(&path);
+            self.browser.selected_paths.remove(&path);
+            self.browser.refresh();
+        }
+        self.library.remove_track(&path);
+        let query = if self.search.active { &self.search.query } else { "" };
+        self.library.clamp_track_index(&self.collections, query, &self.stats);
+        self.scan_library();
+        let message = if remove_file { LIBRARY_FILE_REMOVED } else { "Track hidden from the Library" };
+        self.notification = Some((message.to_owned(), 65));
     }
 
     fn library_remove_from_playlist(&mut self) {
@@ -4665,7 +4953,7 @@ impl App {
             return;
         }
         if let Some(playlist_name) = names.get(self.library.playlist_index).cloned() {
-            if is_smart_playlist(&playlist_name) {
+            if LibraryState::smart_playlist_name(self.library.playlist_index, &self.collections).is_some() {
                 return;
             }
             let visible_paths: Vec<PathBuf> = self.library
@@ -4874,6 +5162,20 @@ impl App {
     fn handle_manage_folders_key(&mut self, key: KeyEvent) {
         let len = self.config.music_folders.len();
         match key.code {
+            KeyCode::Char('a') | KeyCode::Char('A') => self.open_music_folder_picker(),
+            KeyCode::Char('r') if !self.config.hidden_library_tracks.is_empty() => {
+                let mut config = self.config.clone();
+                config.hidden_library_tracks.clear();
+                match config.save() {
+                    Ok(()) => {
+                        self.config = config;
+                        self.scan_library();
+                        self.notification = Some(("Hidden tracks restored; scanning Library".into(), 65));
+                        self.input_mode = InputMode::Normal;
+                    }
+                    Err(error) => self.notification = Some((format!("Could not restore tracks: {error}"), 100)),
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 if self.manage_folders_index > 0 {
                     self.manage_folders_index -= 1;
@@ -4893,7 +5195,7 @@ impl App {
                         self.manage_folders_index -= 1;
                     }
                     self.restart_library_watcher();
-                    self.library.start_scan(&self.config.music_folders);
+                    self.scan_library();
                 }
             }
             KeyCode::Esc => {
@@ -4929,7 +5231,7 @@ impl App {
             KeyCode::Char('3') => {
                 self.screen = AppScreen::Library;
                 if self.library.scan_state == ScanState::Idle {
-                    self.library.start_scan(&self.config.music_folders);
+                    self.scan_library();
                 }
             }
             KeyCode::Char('s') | KeyCode::Enter => {
@@ -5246,6 +5548,7 @@ impl App {
                     if let Some(v) = m.tags.year       { track.year   = Some(v); }
                     if let Some(v) = m.tags.track      { track.track  = Some(v); }
                 }
+                self.library.invalidate_duplicates();
                 // Remove the now-fixed file from the healer list
                 if let Some(actual_idx) = self.healer.current_file_index() {
                     self.healer.files.remove(actual_idx);
@@ -5673,17 +5976,19 @@ mod tests {
             .join("test_stash_open file");
         let _ = std::fs::remove_dir_all(&test_root);
         std::fs::create_dir_all(&test_root).unwrap();
-        for name in ["a.mp3", "b.mp3", "c.mp3", "notes.txt"] {
+        for name in ["100.mp3", "10.mp3", "1.mp3", "2.mp3", "12.mp3", "notes.txt"] {
             std::fs::File::create(test_root.join(name)).unwrap();
         }
-        let target = test_root.join("b.mp3");
+        let target = test_root.join("2.mp3");
 
         let uri = format!("file://{}", target.to_string_lossy().replace(' ', "%20"));
         assert_eq!(startup_path(&uri), target);
 
         let app = App::new(tx, Some(target.clone()), None);
         assert_eq!(app.browser.current_dir, test_root);
-        assert_eq!(app.queue.items.len(), 3);
+        assert_eq!(app.queue.items.len(), 5);
+        let names: Vec<_> = app.queue.items.iter().map(|path| path.file_name().unwrap().to_string_lossy()).collect();
+        assert_eq!(names, ["1.mp3", "2.mp3", "10.mp3", "12.mp3", "100.mp3"]);
         assert_eq!(app.queue.current_track(), Some(target));
 
         let _ = std::fs::remove_dir_all(&test_root);

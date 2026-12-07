@@ -2,14 +2,14 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, BorderType, Clear, List, ListItem, Paragraph},
+    widgets::{Block, Borders, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
 use unicode_width::UnicodeWidthStr;
-use crate::app::{App, AppScreen, BulkTagProgress, DestBrowserFocus, InputMode};
+use crate::app::{App, AppScreen, BulkTagProgress, DestBrowserFocus, InputMode, LIBRARY_REMOVE_FILE_ACTION};
 use crate::healer::{HealerScreen, HealScanState, HealLookupState, HealStatus, EDIT_FIELD_NAMES};
 use crate::browser::PaneType;
-use crate::library::{LibraryPanel, LibrarySort, LibraryState, ScanState, TAG_FIELD_NAMES, BULK_TAG_FIELD_NAMES, is_smart_playlist, favorite_genre};
+use crate::library::{LibraryPanel, LibrarySort, LibraryState, ScanState, TAG_FIELD_NAMES, BULK_TAG_FIELD_NAMES, DUPLICATED_PLAYLIST, favorite_genre};
 use crate::models::{PlaybackStatus, RepeatMode, VisualizerMode};
 use crate::search::{matches_image_extension, matches_text_extension};
 use image::GenericImageView;
@@ -581,7 +581,10 @@ pub fn render(f: &mut Frame, app: &mut App) {
                 .enumerate()
                 .skip(queue_window.start).take(queue_window.len())
                 .map(|(idx, &(_, orig_idx))| {
-                    let path = &app.queue.items[orig_idx];
+                    let queue_path = app.queue.items[orig_idx].clone();
+                    let duration = app.queue.duration(&queue_path).map(format_time)
+                        .unwrap_or_else(|| "--:--".into());
+                    let path = &queue_path;
                     let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Unknown".to_string());
                     let is_highlighted = idx == app.queue_selected_index;
                     let is_playing_track = Some(path) == active_track.as_ref();
@@ -597,6 +600,8 @@ pub fn render(f: &mut Frame, app: &mut App) {
                         Style::default().fg(crate::theme::current().foreground)
                     };
 
+                    let name = right_aligned_duration(&name, &duration,
+                        center_chunks[0].width.saturating_sub(2 + 14) as usize);
                     ListItem::new(Line::from(vec![
                         Span::styled(prefix, Style::default().fg(crate::theme::current().accent)),
                         Span::styled(playing_marker, Style::default().fg(crate::theme::current().success)),
@@ -1235,7 +1240,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(crate::theme::current().muted))
-                .title(" Audio Player "),
+                .title(if app.screen == AppScreen::Queue { " Audio Player · e Equalizer " } else { " Audio Player " }),
         );
         f.render_widget(player_widget, chunks[2]);
     }
@@ -1328,14 +1333,23 @@ pub fn render(f: &mut Frame, app: &mut App) {
     }
 
     // Los overlays/diálogos van siempre al último para que queden encima de todo
-    if app.input_mode == InputMode::CreateCollection {
+    if app.input_mode == InputMode::Equalizer {
+        render_equalizer_popup(f, app);
+    } else if app.input_mode == InputMode::SaveEqualizerPreset {
+        let label = app.equalizer_message.as_deref().unwrap_or("Preset name (same name replaces your preset):");
+        render_input_popup(f, " Save EQ preset ", label, &app.input_value, app.input_cursor);
+    } else if app.input_mode == InputMode::CreateCollection {
         render_input_popup(f, " Create Collection ", "Enter collection name:", &app.input_value, app.input_cursor);
-    } else if app.input_mode == InputMode::CopyPath || app.input_mode == InputMode::MovePath {
+    } else if matches!(app.input_mode, InputMode::CopyPath | InputMode::MovePath | InputMode::AddMusicFolder) {
         if app.dest_browser.is_some() {
             render_dest_browser_popup(f, app);
         }
     } else if app.input_mode == InputMode::ConfirmDelete {
         render_confirm_popup(f, " Delete Selections ", "Are you sure you want to delete selected files? (y/n)");
+    } else if app.input_mode == InputMode::RemoveLibraryTrack {
+        if let Some(path) = &app.pending_library_removal {
+            render_library_removal_popup(f, path);
+        }
     } else if app.input_mode == InputMode::Rename {
         render_input_popup(f, " Rename Item ", "Enter new name:", &app.input_value, app.input_cursor);
     } else if app.input_mode == InputMode::CreateFolder {
@@ -1404,6 +1418,25 @@ fn format_size(bytes: u64) -> String {
         count += 1;
     }
     format!("{:.1} {}", f_bytes, sizes[count])
+}
+
+// Measure terminal cells so long Unicode titles cannot displace the duration.
+fn right_aligned_duration(title: &str, duration: &str, width: usize) -> String {
+    let duration_width = duration.width();
+    if width <= duration_width {
+        return duration.chars().take(width).collect();
+    }
+    let title_width = width - duration_width - 1;
+    let mut label = String::new();
+    let truncated = title.width() > title_width;
+    let limit = title_width.saturating_sub(usize::from(truncated));
+    for ch in title.chars() {
+        if label.width() + unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) > limit { break; }
+        label.push(ch);
+    }
+    if truncated && title_width > 0 { label.push('…'); }
+    let padding = width.saturating_sub(label.width() + duration_width);
+    format!("{}{}{}", label, " ".repeat(padding), duration)
 }
 
 fn format_time(secs: u64) -> String {
@@ -1477,7 +1510,12 @@ fn render_dest_browser_popup(f: &mut Frame, app: &App) {
         None => return,
     };
 
-    let title = if db.is_move { " Move — Select Destination " } else { " Copy — Select Destination " };
+    let adding_folder = app.input_mode == InputMode::AddMusicFolder;
+    let title = match app.input_mode {
+        InputMode::AddMusicFolder => " Add Music Folder ",
+        InputMode::MovePath => " Move — Select Destination ",
+        _ => " Copy — Select Destination ",
+    };
     let area = centered_rect_fixed(90, 24, f.size());
     f.render_widget(Clear, area);
 
@@ -1515,7 +1553,7 @@ fn render_dest_browser_popup(f: &mut Frame, app: &App) {
     let left_block = Block::default()
         .borders(Borders::ALL)
         .border_style(left_border_style)
-        .title(" Drives / MTP ");
+        .title(if adding_folder { " Places " } else { " Drives / MTP " });
     let left_inner = left_block.inner(hchunks[0]);
     f.render_widget(left_block, hchunks[0]);
 
@@ -1570,7 +1608,11 @@ fn render_dest_browser_popup(f: &mut Frame, app: &App) {
     } else {
         // dir_index 0 = "Copy here" virtual entry; 1..=N = actual subdirs
         let copy_here_selected = db.dir_index == 0;
-        let op_label = if db.is_move { "Move here" } else { "Copy here" };
+        let op_label = match app.input_mode {
+            InputMode::AddMusicFolder => "Add this folder",
+            InputMode::MovePath => "Move here",
+            _ => "Copy here",
+        };
         let mut dir_items: Vec<Line> = Vec::new();
 
         // Virtual "Copy here" entry always at top
@@ -1627,6 +1669,16 @@ fn render_dest_browser_popup(f: &mut Frame, app: &App) {
             Paragraph::new(dir_items).scroll((dir_scroll as u16, 0)),
             right_inner,
         );
+    }
+
+    if adding_folder {
+        let keys = if right_focused {
+            " ↑/↓ Select   Enter Add   → Open   ← Parent   Tab Places   Esc Cancel"
+        } else {
+            " ↑/↓ Select   Enter Open place   Tab Folders   Esc Cancel"
+        };
+        f.render_widget(Paragraph::new(keys).wrap(Wrap { trim: true }), vchunks[1]);
+        return;
     }
 
     let dest_str = db.current_dir.to_string_lossy().into_owned();
@@ -1696,6 +1748,41 @@ fn render_conflict_popup(f: &mut Frame, progress: &crate::app::FileOperationProg
     f.render_widget(para, area);
 }
 
+fn render_equalizer_popup(f: &mut Frame, app: &App) {
+    let theme = crate::theme::current();
+    let window = f.size();
+    let width = window.width.min(60);
+    let height = window.height.min(14);
+    let area = Rect::new(window.x + (window.width - width) / 2,
+        window.y + (window.height - height) / 2, width, height);
+    let (name, gains) = app.equalizer.presets().nth(app.equalizer_preset).unwrap_or(("Flat", [0; 5]));
+    let preset_status = if gains == app.equalizer.gains && app.equalizer.enabled { " · active" } else { "" };
+    let mut lines = vec![
+        Line::styled(format!("Preset: {name}{preset_status}"), Style::default().fg(theme.accent)),
+        Line::from(if app.equalizer.enabled { "Equalizer on" } else { "Bypassed" }),
+    ];
+    for (index, (_, label)) in crate::equalizer::BANDS.iter().enumerate() {
+        let gain = app.equalizer.gains[index];
+        let selected = index == app.equalizer_band;
+        let marker = if selected { "›" } else { " " };
+        let style = if selected { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD) }
+            else { Style::default().fg(theme.foreground) };
+        lines.push(Line::styled(format!("{marker} {label:<7} {gain:+3} dB"), style));
+    }
+    lines.extend([
+        Line::styled("↑↓ Band  ←→ Gain  Tab Preset  Enter Apply", Style::default().fg(theme.muted)),
+        Line::styled("s Save preset  b Bypass  Esc Close", Style::default().fg(theme.muted)),
+    ]);
+    if let Some(message) = &app.equalizer_message {
+        lines.push(Line::from(message.as_str()));
+    }
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }).block(
+        Block::default().borders(Borders::ALL).border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.accent)).title(" Equalizer "),
+    ).style(Style::default().fg(theme.foreground).bg(theme.background)), area);
+}
+
 fn render_input_popup(f: &mut Frame, title: &str, label: &str, value: &str, cursor_pos: usize) {
     let area = centered_rect_fixed(60, 5, f.size());
     f.render_widget(Clear, area);
@@ -1745,6 +1832,28 @@ fn render_confirm_popup(f: &mut Frame, title: &str, label: &str) {
     f.render_widget(confirm_para, area);
 }
 
+fn render_library_removal_popup(f: &mut Frame, path: &std::path::Path) {
+    let path = path.to_string_lossy();
+    let width = f.size().width.min(90);
+    let height = (path.width().div_ceil(width.saturating_sub(4).max(1) as usize) + 7)
+        .min(f.size().height as usize) as u16;
+    let area = centered_rect_fixed(width, height, f.size());
+    let theme = crate::theme::current();
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from("[h] Hide from Stash Library"),
+            Line::from(Span::styled(LIBRARY_REMOVE_FILE_ACTION, Style::default().fg(theme.error))),
+            Line::from("[Esc] Cancel"),
+            Line::from(""),
+            Line::from(path.as_ref()),
+        ])
+        .wrap(Wrap { trim: false })
+        .block(Block::default().borders(Borders::ALL).title(" Remove Track ")),
+        area,
+    );
+}
+
 fn render_update_popup(f: &mut Frame, version: &str) {
     let area = centered_rect_fixed(60, 9, f.size());
     f.render_widget(Clear, area);
@@ -1776,14 +1885,18 @@ fn render_update_popup(f: &mut Frame, version: &str) {
 
 fn render_manage_folders_popup(f: &mut Frame, app: &App) {
     let height = (app.config.music_folders.len() as u16 + 6).clamp(8, 24);
-    let area = centered_rect_fixed(60, height, f.size());
+    let area = centered_rect_fixed(78, height, f.size());
     f.render_widget(Clear, area);
 
     let popup_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
         .border_style(Style::default().fg(crate::theme::current().accent))
-        .title(" Music Folders  d/x remove  Esc close ");
+        .title(if app.config.hidden_library_tracks.is_empty() {
+            " Music Folders  [a] Add  [d/x] Remove  [Esc] Close "
+        } else {
+            " Music Folders  [a] Add  [d/x] Remove  [r] Restore hidden  [Esc] Close "
+        });
 
     let inner = popup_block.inner(area);
     f.render_widget(popup_block, area);
@@ -1797,7 +1910,7 @@ fn render_manage_folders_popup(f: &mut Frame, app: &App) {
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "  Browse to a folder in the Browser and press m to add it.",
+                "  Press a to choose a music folder.",
                 Style::default().fg(crate::theme::current().foreground),
             )),
         ]);
@@ -1825,22 +1938,8 @@ fn render_manage_folders_popup(f: &mut Frame, app: &App) {
         })
         .collect();
 
-    let hint = Line::from(vec![
-        Span::styled("  Browse to a folder in Browser and press ", Style::default().fg(crate::theme::current().muted)),
-        Span::styled("m", Style::default().fg(crate::theme::current().warning)),
-        Span::styled(" to add it", Style::default().fg(crate::theme::current().muted)),
-    ]);
-
-    let chunks = ratatui::layout::Layout::default()
-        .direction(ratatui::layout::Direction::Vertical)
-        .constraints([
-            ratatui::layout::Constraint::Min(1),
-            ratatui::layout::Constraint::Length(1),
-        ])
-        .split(inner);
-
-    f.render_widget(List::new(items), chunks[0]);
-    f.render_widget(Paragraph::new(hint), chunks[1]);
+    let mut state = ListState::default().with_selected(Some(app.manage_folders_index));
+    f.render_stateful_widget(List::new(items), inner, &mut state);
 }
 
 fn render_add_to_collection_popup(f: &mut Frame, app: &mut App) {
@@ -1990,7 +2089,11 @@ fn render_podcasts(f: &mut Frame, app: &mut App, area: Rect) {
 Search with / or add a feed with a.").wrap(ratatui::widgets::Wrap { trim: true }).style(Style::default().fg(theme.muted)), inner);
     }
     let items: Vec<ListItem> = p.feed.as_ref().map(|feed| feed.episodes.iter().skip(episode_window.start).take(episode_window.len()).map(|e| {
-        ListItem::new(format!("{} {}", if p.downloaded.contains(&e.url) { "↓" } else { " " }, e.title))
+        let duration = if e.duration.trim().is_empty() { "--:--".to_string() }
+            else if let Ok(seconds) = e.duration.trim().parse::<u64>() { format_time(seconds) }
+            else { e.duration.trim().to_string() };
+        let label = right_aligned_duration(&e.title, &duration, columns[1].width.saturating_sub(6) as usize);
+        ListItem::new(format!("{} {}", if p.downloaded.contains(&e.url) { "↓" } else { " " }, label))
     }).collect()).unwrap_or_default();
     p.episode_list_state.select(p.feed.as_ref().filter(|feed| !feed.episodes.is_empty()).map(|_| p.episode_index));
     let episodes_title = p.feed.as_ref().map(|feed| format!(" {} — Episodes · {} [o] ", feed.show.title, p.episode_sort.label())).unwrap_or_else(|| " Episodes ".into());
@@ -2257,7 +2360,9 @@ fn render_help_popup(f: &mut Frame, scroll: u16) {
         Line::from(vec![k("  N                 "), d("New playlist (Playlists panel)")]),
         Line::from(vec![k("  D                 "), d("Delete playlist (with confirmation)")]),
         Line::from(vec![k("  x                 "), d("Remove track from current playlist")]),
+        Line::from(vec![k("  d / Delete        "), d("Hide a Library track or remove its file")]),
         Line::from(vec![k("  R                 "), d("Re-scan music folders")]),
+        Line::from(vec![k("  A                 "), d("Choose a folder to add to the Library")]),
         Line::from(vec![k("  F                 "), d("Manage music folders")]),
         Line::from(vec![k("  /                 "), d("Filter by title / artist / album / filename")]),
         Line::from(""),
@@ -2278,6 +2383,7 @@ fn render_help_popup(f: &mut Frame, scroll: u16) {
         Line::from(vec![k("  z                 "), d("Toggle Shuffle")]),
         Line::from(""),
         Line::from(h("── Player (2) ──────────────────────────────────────────────────")),
+        Line::from(vec![k("  e                 "), d("Open equalizer and presets")]),
         Line::from(vec![k("  d / x             "), d("Remove selected item")]),
         Line::from(vec![k("  K / J  Ctrl+↑/↓   "), d("Move item up / down")]),
         Line::from(vec![k("  C                 "), d("Clear entire queue")]),
@@ -3025,12 +3131,12 @@ fn render_library_playlists(f: &mut Frame, app: &App, area: Rect) {
 
     let items: Vec<ListItem> = names.iter().enumerate().map(|(i, name)| {
         let is_sel = i == app.library.playlist_index;
-        let smart = is_smart_playlist(name.as_str());
+        let smart = LibraryState::smart_playlist_name(i, &app.collections);
 
         let label = if i == 0 {
             format!(" {} ({})", name, total_tracks)
-        } else if smart {
-            if name == "Stats" {
+        } else if let Some(smart) = smart {
+            if smart == "Stats" {
                 format!(" ~ {}", name)
             } else if is_sel {
                 let count = app.library.visible_tracks(&app.collections, "", &app.stats).len();
@@ -3048,7 +3154,7 @@ fn render_library_playlists(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(crate::theme::current().background).bg(crate::theme::current().accent).add_modifier(Modifier::BOLD)
         } else if is_sel {
             Style::default().fg(crate::theme::current().accent)
-        } else if smart {
+        } else if smart.is_some() {
             Style::default().fg(crate::theme::current().warning)
         } else {
             Style::default().fg(crate::theme::current().foreground)
@@ -3069,7 +3175,8 @@ fn render_library_playlists(f: &mut Frame, app: &App, area: Rect) {
         .title(title);
 
     let list = List::new(items).block(block);
-    f.render_widget(list, area);
+    let mut selection = ListState::default().with_selected(Some(app.library.playlist_index));
+    f.render_stateful_widget(list, area, &mut selection);
 }
 
 fn render_library_tracks(f: &mut Frame, app: &mut App, area: Rect) {
@@ -3083,9 +3190,7 @@ fn render_library_tracks(f: &mut Frame, app: &mut App, area: Rect) {
     let filter_query = if app.search.active { app.search.query.as_str() } else { "" };
 
     // Stats panel replaces the track list
-    let playlist_name = LibraryState::playlist_names(&app.collections)
-        .get(app.library.playlist_index)
-        .cloned()
+    let playlist_name = LibraryState::smart_playlist_name(app.library.playlist_index, &app.collections)
         .unwrap_or_default();
     if playlist_name == "Stats" {
         render_stats_panel(f, app, area);
@@ -3099,6 +3204,7 @@ fn render_library_tracks(f: &mut Frame, app: &mut App, area: Rect) {
         ScanState::Done => "",
         ScanState::Idle => "",
     };
+    let duplicates = playlist_name == DUPLICATED_PLAYLIST;
     let count = visible.len();
     let filter_suffix = if filter_query.is_empty() {
         String::new()
@@ -3116,7 +3222,11 @@ fn render_library_tracks(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         String::new()
     };
-    let title = format!(" Library — {} tracks{}{}{}{}  [o] Sort  [m] Mark ", app.library.tracks.len(), filter_suffix, sort_label, scan_suffix, marked_label);
+    let title = if duplicates {
+        format!(" Duplicated ({count})  [d] Remove  [/] Filter{scan_suffix} ")
+    } else {
+        format!(" Library  [d] Remove  [A] Add folder  [F] Folders — {} tracks{}{}{}{}  [o] Sort  [m] Mark ", app.library.tracks.len(), filter_suffix, sort_label, scan_suffix, marked_label)
+    };
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -3126,9 +3236,9 @@ fn render_library_tracks(f: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    if app.library.tracks.is_empty() && app.library.scan_state == ScanState::Idle {
+    if app.library.tracks.is_empty() && (app.config.music_folders.is_empty() || app.library.scan_state == ScanState::Idle) {
         let msg = if app.config.music_folders.is_empty() {
-            "Add music_folders to ~/.config/stash/config.json and press R to scan"
+            "Press A to choose a music folder."
         } else {
             "Press R to scan your music library"
         };
@@ -3143,10 +3253,27 @@ fn render_library_tracks(f: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
+    if duplicates && visible.is_empty() {
+        let message = if !filter_query.is_empty() {
+            "No duplicate candidates match this filter."
+        } else if app.library.scan_state == ScanState::Scanning {
+            "Scanning for duplicate candidates…"
+        } else {
+            "No duplicate candidates found."
+        };
+        f.render_widget(Paragraph::new(message), inner);
+        return;
+    }
+
+    let path_rows = if duplicates { 2 } else { 0 };
     let track_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(0)].as_ref())
+        .constraints([Constraint::Length(1), Constraint::Min(0), Constraint::Length(path_rows)])
         .split(inner);
+    if duplicates && let Some(track) = visible.get(app.library.track_index) {
+        let path = track.path.to_string_lossy();
+        f.render_widget(Paragraph::new(path).wrap(Wrap { trim: false }), track_chunks[2]);
+    }
 
     let active_track = {
         let state = app.audio.shared_state.lock().unwrap();
@@ -3154,9 +3281,10 @@ fn render_library_tracks(f: &mut Frame, app: &mut App, area: Rect) {
     };
 
     let col_w = inner.width as usize;
-    let third_col_label = match playlist_name.as_str() {
+    let third_col_label = match playlist_name {
         "Most Played" | "Top 100" => "Plays",
         "Most Skipped" => "Skips",
+        DUPLICATED_PLAYLIST => "File",
         _ => "Album",
     };
     let (artist_w, title_w, third_w) = library_track_column_widths(col_w);
@@ -3192,7 +3320,7 @@ fn render_library_tracks(f: &mut Frame, app: &mut App, area: Rect) {
         let dur = track.duration_secs.map(format_time).unwrap_or_else(|| "--:--".to_string());
 
         // For stats-based smart playlists, show play/skip count instead of album.
-        let third_col: String = match playlist_name.as_str() {
+        let third_col: String = match playlist_name {
             "Most Played" | "Top 100" => {
                 let n = app.stats.tracks.get(&track.path).map(|s| s.play_count).unwrap_or(0);
                 format!("{} plays", n)
@@ -3201,6 +3329,7 @@ fn render_library_tracks(f: &mut Frame, app: &mut App, area: Rect) {
                 let n = app.stats.tracks.get(&track.path).map(|s| s.skip_count).unwrap_or(0);
                 format!("{} skips", n)
             }
+            DUPLICATED_PLAYLIST => track.path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
             _ => track.album.as_deref().unwrap_or("").to_string(),
         };
 
@@ -4049,5 +4178,22 @@ mod viewport_tests {
         }
         assert_eq!(centered_list_window(0, 0, 10), 0..0);
         assert_eq!(centered_list_window(100, 200, 10), 90..100);
+    }
+}
+
+#[cfg(test)]
+mod duration_label_tests {
+    use super::*;
+
+    #[test]
+    fn durations_stay_at_right_edge_for_long_and_unicode_titles() {
+        for title in ["Short", "A very long track title that must be clipped", "歌曲歌曲歌曲", "Cafe\u{301}"] {
+            let label = right_aligned_duration(title, "03:45", 16);
+            assert_eq!(label.width(), 16);
+            assert!(label.ends_with(" 03:45"));
+        }
+        assert_eq!(right_aligned_duration("Song", "03:45", 0), "");
+        assert_eq!(right_aligned_duration("Song", "03:45", 5), "03:45");
+        assert_eq!(format_time(3723), "1:02:03");
     }
 }

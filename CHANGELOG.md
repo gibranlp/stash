@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.4 — 2026-12-07
+
+- Browse for music folders directly from the Library.
+- Review likely duplicate songs and hide individual tracks or remove their files from the Library.
+
+- Refresh album artwork sizing when the terminal font changes.
+- Add a five-band player equalizer with built-in and custom presets.
+- Keep externally opened videos playing after Stash closes.
+
 ## 1.0.2 — 2026-11-26
 
 - Fix strict Clippy failures in shared-player settings, queue updates, and service migration without changing playback behavior.

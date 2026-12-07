@@ -198,6 +198,12 @@ fn rotate_vinyl(source: &image::DynamicImage, phase: u16) -> image::DynamicImage
     image::DynamicImage::ImageRgba8(output)
 }
 
+pub fn terminal_cell_size(window: &crossterm::terminal::WindowSize) -> Option<(u16, u16)> {
+    let width = window.width.checked_div(window.columns)?;
+    let height = window.height.checked_div(window.rows)?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 pub type GraphicsProtocol = Box<dyn ratatui_image::protocol::ResizeProtocol>;
 
 pub struct GraphicsRequest {
@@ -295,6 +301,18 @@ mod tests {
     use super::*;
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn cell_size_tracks_font_changes_in_the_same_window() {
+        use crossterm::terminal::WindowSize;
+
+        let original = WindowSize { columns: 100, rows: 30, width: 1200, height: 720 };
+        let smaller = WindowSize { columns: 150, rows: 45, ..original };
+        assert_eq!(terminal_cell_size(&original), Some((12, 24)));
+        assert_eq!(terminal_cell_size(&smaller), Some((8, 16)));
+        assert_eq!(terminal_cell_size(&WindowSize { width: 0, ..smaller }), None);
+        assert_eq!(terminal_cell_size(&WindowSize { rows: 0, ..smaller }), None);
+    }
 
     #[test]
     fn vinyl_clock_moves_every_frame_and_resumes_without_a_jump() {

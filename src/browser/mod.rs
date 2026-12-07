@@ -77,7 +77,7 @@ impl BrowserState {
                     }
                 }
             }
-            injected.sort_by_key(|a| a.0.to_lowercase());
+            injected.sort_by_cached_key(|a| crate::sorting::natural_key(&a.0));
             for (name, drive_path) in injected {
                 let is_selected = self.selected_paths.contains(&drive_path);
                 let is_expanded = self.expanded_paths.contains(&drive_path);
@@ -301,8 +301,8 @@ pub fn build_tree(
         }
     }
 
-    directories.sort_by_cached_key(|a| a.0.to_lowercase());
-    files.sort_by_cached_key(|a| a.name.to_lowercase());
+    directories.sort_by_cached_key(|a| crate::sorting::natural_key(&a.0));
+    files.sort_by_cached_key(|a| crate::sorting::natural_key(&a.name));
 
     for (name, entry_path) in directories {
         let is_expanded = expanded_paths.contains(&entry_path);
@@ -418,5 +418,24 @@ mod tests {
         assert!(!browser.files[2].is_selected);
 
         let _ = fs::remove_dir_all(&test_root);
+    }
+}
+
+#[cfg(test)]
+mod natural_order_tests {
+    use super::*;
+
+    #[test]
+    fn browser_keeps_directories_first_and_numbers_files_naturally() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["100.mp3", "12.mp3", "1.mp3", "10.mp3", "2.mp3"] {
+            fs::write(directory.path().join(name), []).unwrap();
+        }
+        for name in ["Disc 10", "Disc 2", "Disc 1"] {
+            fs::create_dir(directory.path().join(name)).unwrap();
+        }
+        let browser = BrowserState::new(directory.path().to_path_buf(), false);
+        let names: Vec<_> = browser.files.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(names, ["Disc 1", "Disc 2", "Disc 10", "1.mp3", "2.mp3", "10.mp3", "12.mp3", "100.mp3"]);
     }
 }

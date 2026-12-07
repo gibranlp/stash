@@ -48,6 +48,8 @@ stash               # open in the default music directory
 stash /media/Music  # open in a specific folder
 ```
 
+In **Player**, press `e` to open the five-band equalizer. Use **Tab** or **Shift+Tab** to browse presets and **Enter** to apply one. Adjust bands with the arrow keys, press `s` to save a named preset, or press `b` to bypass the equalizer. Stash remembers your settings and custom presets.
+
 Press `?` inside STASH for the full keyboard shortcuts guide.
 
 Stash uses its built-in audio decoder first. Install `ffmpeg` (including `ffprobe`) to play additional formats such as Opus, including WebM audio saved with an `.mp3` extension. Unsupported files are decoded as a stream without modifying the original; pause, volume, seeking, and the visualizer remain available. Files ending in `.opus` are also recognized as audio. Ordinary video files still open in your desktop's default application.
@@ -106,4 +108,10 @@ Tabs use the same order everywhere: **1 Browser · 2 Player · 3 Radio · 4 Podc
 
 Player, Radio, and Podcasts share `Space` / `p` for play/pause, `s` to stop, `n` / `b` for next/previous, `+` / `-` for volume, `/` to search, and `?` for help. `Enter` activates the highlighted item. For tracks and downloaded podcast episodes, `H` / `L` or `Shift+Left` / `Shift+Right` seek five seconds; live radio cannot seek. Next/previous on Podcasts follows the opened episode list and downloads an episode if needed. Stopping cancels pending podcast autoplay while letting a download finish.
 
-Use `f` to favorite a radio station or subscribe to a podcast; `F` filters radio favorites or focuses podcast subscriptions. Podcasts use `R` to refresh and `o` to sort episodes. Library also accepts `o` to sort. `r` cycles repeat for tracks/episodes and `z` shuffles the Player queue; unavailable live-radio operations show a notice. `v` cycles the visualizer in Player/Radio, and `[` / `]` adjust its decay (`<` / `>` remain aliases). Browser selection/file operations and Healer editing retain their contextual keys.
+Use `f` to favorite a radio station or subscribe to a podcast; `F` filters radio favorites or focuses podcast subscriptions. Podcasts use `R` to refresh and `o` to sort episodes. In Library, press `A` to browse for a music folder, `F` to manage configured folders, or `o` to sort. In the folder picker, use the right arrow to open a folder and Enter to add it.
+
+### Reviewing duplicate songs
+
+In Library, select **Duplicated** and press Tab to focus the tracks. Candidates share a title and artist after case and whitespace normalization, and their durations are within two seconds. Untagged tracks can use the filename for their title. Each candidate shows its filename, duration, and selected file path so you can review copies before removing one.
+
+Press `d` or Delete on a track to review removal options. Press `h` to hide it from the Library across scans, or `t` to move its file to Trash on Linux (permanently delete it on other platforms). Press Esc to cancel. To restore hidden tracks to the index, press `F` then `r` in Library. `r` cycles repeat for tracks/episodes and `z` shuffles the Player queue; unavailable live-radio operations show a notice. `v` cycles the visualizer in Player/Radio, and `[` / `]` adjust its decay (`<` / `>` remain aliases). Browser selection/file operations and Healer editing retain their contextual keys.

@@ -1,12 +1,19 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Sender, Receiver};
+use lofty::file::AudioFile;
 use rand::seq::SliceRandom;
 use rand::Rng;
 use rand::thread_rng;
+
+type DurationWorker = (Sender<PathBuf>, Receiver<(PathBuf, Option<u64>)>);
 
 pub struct PlaybackQueue {
     pub items: Vec<PathBuf>,
     pub current_index: Option<usize>,
     pub shuffle_indices: Vec<usize>,
+    durations: HashMap<PathBuf, Option<u64>>,
+    duration_worker: Option<DurationWorker>,
 }
 
 impl PlaybackQueue {
@@ -15,7 +22,39 @@ impl PlaybackQueue {
             items: Vec::new(),
             current_index: None,
             shuffle_indices: Vec::new(),
+            durations: HashMap::new(),
+            duration_worker: None,
         }
+    }
+
+    /// Probe only requested rows, once per path, without blocking terminal rendering.
+    pub fn duration(&mut self, path: &Path) -> Option<u64> {
+        if let Some((_, results)) = &self.duration_worker {
+            for (path, duration) in results.try_iter() {
+                self.durations.insert(path, duration);
+            }
+        }
+        if let Some(duration) = self.durations.get(path) {
+            return *duration;
+        }
+        let (requests, _) = self.duration_worker.get_or_insert_with(|| {
+            let (requests, incoming) = mpsc::channel::<PathBuf>();
+            let (results, completed) = mpsc::channel();
+            std::thread::spawn(move || {
+                for path in incoming {
+                    let duration = lofty::probe::Probe::open(&path)
+                        .and_then(|probe| probe.read()).ok()
+                        .map(|file| file.properties().duration().as_secs())
+                        .filter(|&seconds| seconds > 0);
+                    if results.send((path, duration)).is_err() { break; }
+                }
+            });
+            (requests, completed)
+        });
+        if requests.send(path.to_path_buf()).is_ok() {
+            self.durations.insert(path.to_path_buf(), None);
+        }
+        None
     }
 
     pub fn add(&mut self, path: PathBuf) {
