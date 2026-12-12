@@ -1,3 +1,5 @@
+mod folder_sizes;
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,6 +14,7 @@ pub enum PaneType {
 
 pub struct BrowserState {
     pub current_dir: PathBuf,
+    pub folder_sizes: folder_sizes::FolderSizes,
     pub files: Vec<FileItem>,
     pub file_index: usize,
     pub focused_pane: PaneType,
@@ -25,6 +28,7 @@ impl BrowserState {
     pub fn new(initial_dir: PathBuf, show_hidden: bool) -> Self {
         let mut state = Self {
             current_dir: initial_dir,
+            folder_sizes: folder_sizes::FolderSizes::default(),
             files: Vec::new(),
             file_index: 0,
             focused_pane: PaneType::Files,
@@ -40,6 +44,7 @@ impl BrowserState {
     // Le pegamos un refresh al árbol: reconstruye la lista de archivos
     // y ajusta el índice pa que no se salga de rango
     pub fn refresh(&mut self) {
+        self.folder_sizes.refresh();
         let mut new_files = Vec::new();
         build_tree(
             &self.current_dir,
@@ -220,6 +225,28 @@ impl BrowserState {
             // Select only the folder itself — operations expand contents recursively as needed
             self.selected_paths.insert(folder_path.clone());
             self.files[idx].is_selected = true;
+        }
+    }
+
+    pub fn select_folder_files(&mut self) {
+        self.shift_start = None;
+        let mut folder = self.current_dir.clone();
+        if let Some(item) = self.files.get(self.file_index) {
+            if item.is_dir {
+                folder = item.path.clone();
+                if self.expanded_paths.insert(folder.clone()) {
+                    self.refresh();
+                }
+            } else if let Some(parent) = item.path.parent() {
+                folder = parent.to_path_buf();
+            }
+        }
+
+        for file in &mut self.files {
+            if !file.is_dir && file.path.parent() == Some(folder.as_path()) {
+                self.selected_paths.insert(file.path.clone());
+                file.is_selected = true;
+            }
         }
     }
 

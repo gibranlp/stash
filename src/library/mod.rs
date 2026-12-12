@@ -187,6 +187,13 @@ pub struct BulkTagEditorState {
     pub save_result: Option<String>,
 }
 
+#[derive(Default)]
+struct HistoryPlaylistCounts {
+    played: usize,
+    skipped: usize,
+    favorite_genre: usize,
+}
+
 pub struct LibraryState {
     pub tracks: Vec<LibraryTrack>,
     pub focused_panel: LibraryPanel,
@@ -199,6 +206,7 @@ pub struct LibraryState {
     pub pending_scan: Option<Arc<Mutex<Option<Vec<LibraryTrack>>>>>,
     pub sort: LibrarySort,
     duplicates: OnceCell<Vec<usize>>,
+    history_playlist_counts: OnceCell<HistoryPlaylistCounts>,
 }
 
 impl LibraryState {
@@ -215,17 +223,23 @@ impl LibraryState {
             pending_scan: None,
             sort: LibrarySort::Default,
             duplicates: OnceCell::new(),
+            history_playlist_counts: OnceCell::new(),
         }
     }
 
-    pub fn invalidate_duplicates(&mut self) {
+    pub fn invalidate_playlist_data(&mut self) {
         self.duplicates.take();
+        self.invalidate_history_playlist_counts();
+    }
+
+    pub fn invalidate_history_playlist_counts(&mut self) {
+        self.history_playlist_counts.take();
     }
 
     pub fn remove_track(&mut self, path: &Path) {
         self.tracks.retain(|track| track.path != path);
         self.selected_tracks.remove(path);
-        self.invalidate_duplicates();
+        self.invalidate_playlist_data();
     }
 
     pub fn start_scan(&mut self, music_folders: &[String], hidden_tracks: &[PathBuf]) {
@@ -239,7 +253,7 @@ impl LibraryState {
             self.tracks.clear();
             self.selected_tracks.clear();
             self.pending_scan = None;
-            self.invalidate_duplicates();
+            self.invalidate_playlist_data();
             self.track_index = 0;
             self.scan_state = ScanState::Done;
             return;
@@ -329,17 +343,18 @@ impl LibraryState {
         });
     }
 
-    pub fn poll_scan(&mut self) -> bool {
+    pub fn poll_scan(&mut self, collections: &Collections, query: &str, stats: &ListenStats) -> bool {
         let result = self
             .pending_scan
             .as_ref()
             .and_then(|slot| slot.lock().unwrap().take());
         if let Some(tracks) = result {
+            let previous_paths = self.visible_track_paths(collections, query, stats);
             self.tracks = tracks;
-            self.invalidate_duplicates();
+            self.invalidate_playlist_data();
             self.scan_state = ScanState::Done;
             self.pending_scan = None;
-            self.track_index = 0;
+            self.restore_track_index(&previous_paths, collections, query, stats);
             true
         } else {
             false
@@ -361,6 +376,36 @@ impl LibraryState {
     pub fn smart_playlist_name(index: usize, collections: &Collections) -> Option<&'static str> {
         index.checked_sub(1 + collections.collections.len())
             .and_then(|index| SMART_PLAYLISTS.get(index).copied())
+    }
+
+    pub fn smart_playlist_count(&self, name: &str, stats: &ListenStats) -> Option<usize> {
+        match name {
+            "Most Played" | "Top 100" | "Most Skipped" | "Favorite Genre" => {
+                let counts = self.history_playlist_counts.get_or_init(|| {
+                    let favorite = favorite_genre(stats, &self.tracks);
+                    let mut counts = HistoryPlaylistCounts::default();
+                    for track in &self.tracks {
+                        if let Some(history) = stats.tracks.get(&track.path) {
+                            counts.played += usize::from(history.play_count > 0);
+                            counts.skipped += usize::from(history.skip_count > 0);
+                        }
+                        if let (Some(genre), Some(favorite)) = (track.genre.as_deref(), favorite.as_deref()) {
+                            counts.favorite_genre += usize::from(genre.eq_ignore_ascii_case(favorite));
+                        }
+                    }
+                    counts
+                });
+                Some(match name {
+                    "Most Played" => counts.played,
+                    "Top 100" => counts.played.min(100),
+                    "Most Skipped" => counts.skipped,
+                    _ => counts.favorite_genre,
+                })
+            }
+            "By Artist" | "By Album" => Some(self.tracks.len()),
+            DUPLICATED_PLAYLIST => Some(self.duplicates.get_or_init(|| duplicate_track_indices(&self.tracks)).len()),
+            _ => None,
+        }
     }
 
     // Returns tracks visible in the tracks pane, filtered by playlist and query.
@@ -470,6 +515,27 @@ impl LibraryState {
         result
     }
 
+    pub fn visible_track_paths(&self, collections: &Collections, query: &str, stats: &ListenStats) -> Vec<PathBuf> {
+        self.visible_tracks(collections, query, stats)
+            .into_iter().map(|track| track.path.clone()).collect()
+    }
+
+    pub fn restore_track_index(&mut self, previous_paths: &[PathBuf], collections: &Collections, query: &str, stats: &ListenStats) {
+        let visible = self.visible_tracks(collections, query, stats);
+        let index = self.track_index.min(previous_paths.len());
+        let matching_index = previous_paths.get(index)
+            .and_then(|path| visible.iter().position(|track| &track.path == path));
+
+        self.track_index = matching_index.unwrap_or_else(|| {
+            let indices: HashMap<_, _> = visible.iter().enumerate()
+                .map(|(index, track)| (track.path.as_path(), index))
+                .collect();
+            previous_paths[index..].iter().chain(previous_paths[..index].iter().rev())
+                .find_map(|path| indices.get(path.as_path()).copied())
+                .unwrap_or_else(|| index.min(visible.len().saturating_sub(1)))
+        });
+    }
+
     pub fn clamp_track_index(&mut self, collections: &Collections, query: &str, stats: &ListenStats) {
         let len = self.visible_tracks(collections, query, stats).len();
         if len == 0 {
@@ -499,7 +565,9 @@ pub fn favorite_genre(stats: &ListenStats, tracks: &[LibraryTrack]) -> Option<St
             }
         }
     }
-    genre_secs.into_iter().max_by_key(|(_, v)| *v).map(|(g, _)| g)
+    genre_secs.into_iter()
+        .max_by(|(genre_a, secs_a), (genre_b, secs_b)| secs_a.cmp(secs_b).then_with(|| genre_b.cmp(genre_a)))
+        .map(|(genre, _)| genre)
 }
 
 fn scan_single_track(path: PathBuf) -> LibraryTrack {
@@ -850,6 +918,47 @@ fn apply_tag_fields(tag: &mut lofty::tag::Tag, editor: &TagEditorState) {
 #[cfg(test)]
 mod sorting_tests {
     use super::*;
+    #[test]
+    fn smart_playlist_counts_match_unfiltered_membership() {
+        let mut library = LibraryState::new();
+        let mut stats = ListenStats::default();
+        for index in 0..102 {
+            let path = PathBuf::from(format!("{index}.mp3"));
+            if index < 101 {
+                stats.record_play(&path, 10);
+            }
+            library.tracks.push(LibraryTrack {
+                path,
+                title: Some(format!("Track {index}")),
+                artist: None,
+                album: None,
+                track: None,
+                year: None,
+                genre: Some(if index < 51 { "Rock" } else { "Jazz" }.into()),
+                duration_secs: None,
+            });
+        }
+        stats.record_skip(Path::new("101.mp3"), 5);
+        stats.record_play(Path::new("outside-library.mp3"), 10);
+        let collections = Collections::default();
+        for (index, name) in LibraryState::playlist_names(&collections).iter().enumerate().skip(1) {
+            library.playlist_index = index;
+            let count = library.smart_playlist_count(name, &stats);
+            if name == "Stats" {
+                assert_eq!(count, None);
+            } else {
+                assert_eq!(count, Some(library.visible_tracks(&collections, "", &stats).len()), "{name}");
+            }
+        }
+        assert_eq!(library.smart_playlist_count("Top 100", &stats), Some(100));
+        assert_eq!(library.smart_playlist_count("Most Skipped", &stats), Some(1));
+        stats.record_skip(Path::new("0.mp3"), 5);
+        library.invalidate_history_playlist_counts();
+        assert_eq!(library.smart_playlist_count("Most Skipped", &stats), Some(2));
+        library.remove_track(Path::new("0.mp3"));
+        assert_eq!(library.smart_playlist_count("Most Skipped", &stats), Some(1));
+    }
+
     #[test]
     fn duplicates_match_normalized_tags_and_duration_before_filtering() {
         let mut library = LibraryState::new();

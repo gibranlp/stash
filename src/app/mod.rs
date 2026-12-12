@@ -88,6 +88,8 @@ pub struct DestBrowserState {
     pub dirs: Vec<PathBuf>,
     pub dir_index: usize,
     pub dir_scroll: usize,
+    pub first_dir_index: usize,
+    pub folder_error: Option<String>,
     pub quick_paths: Vec<(String, PathBuf)>,
     pub quick_index: usize,
     pub focus: DestBrowserFocus,
@@ -97,12 +99,19 @@ pub struct DestBrowserState {
 }
 
 impl DestBrowserState {
-    pub fn new(start_dir: PathBuf, quick_paths: Vec<(String, PathBuf)>, is_move: bool) -> Self {
+    pub fn new(
+        start_dir: PathBuf,
+        quick_paths: Vec<(String, PathBuf)>,
+        is_move: bool,
+        allow_create_folder: bool,
+    ) -> Self {
         Self {
             current_dir: start_dir,
             dirs: Vec::new(),
             dir_index: 0,
             dir_scroll: 0,
+            first_dir_index: 1 + usize::from(allow_create_folder),
+            folder_error: None,
             quick_paths,
             quick_index: 0,
             focus: DestBrowserFocus::Quick,
@@ -131,7 +140,8 @@ impl DestBrowserState {
     // Navega a un directorio en background para no trancar el hilo principal
     pub fn navigate_to(&mut self, dir: PathBuf) {
         self.current_dir = dir.clone();
-        self.dir_index = 1; // 0 = "Copy here" virtual entry, 1 = first real subdir
+        self.dir_index = self.first_dir_index;
+        self.dirs.clear();
         self.dir_scroll = 0;
         self.loading = true;
         let slot: Arc<Mutex<Option<Vec<PathBuf>>>> = Arc::new(Mutex::new(None));
@@ -151,13 +161,10 @@ impl DestBrowserState {
             self.dirs = dirs;
             self.loading = false;
             self.pending_dirs = None;
-            // dir_index 0 = "Copy here", 1..=dirs.len() = actual subdirs
-            if self.dir_index > self.dirs.len() {
-                self.dir_index = self.dirs.len(); // clamp to last real dir
+            if self.dirs.is_empty() && self.dir_index >= self.first_dir_index {
+                self.dir_index = 0;
             }
-            if self.dirs.is_empty() {
-                self.dir_index = 0; // no subdirs — default to "Copy here"
-            }
+            self.dir_index = self.dir_index.min(self.last_dir_index());
             true
         } else {
             false
@@ -165,11 +172,15 @@ impl DestBrowserState {
     }
 
     pub fn enter_highlighted(&mut self) {
-        // dir_index 0 = "Copy here" virtual entry; real dirs are at 1..=dirs.len()
-        if self.dir_index > 0 && !self.dirs.is_empty() {
-            let target = self.dirs[self.dir_index - 1].clone();
-            self.navigate_to(target);
+        if self.dir_index >= self.first_dir_index
+            && let Some(target) = self.dirs.get(self.dir_index - self.first_dir_index)
+        {
+            self.navigate_to(target.clone());
         }
+    }
+
+    fn last_dir_index(&self) -> usize {
+        self.first_dir_index + self.dirs.len() - 1
     }
 
     pub fn go_up(&mut self) {
@@ -188,8 +199,7 @@ impl DestBrowserState {
     }
 
     pub fn move_down(&mut self) {
-        // Allow moving through 0 (Copy here) up to dirs.len() (last real subdir)
-        if self.dir_index < self.dirs.len() {
+        if self.dir_index < self.last_dir_index() {
             self.dir_index += 1;
         }
         self.clamp_scroll(10);
@@ -224,6 +234,29 @@ pub enum InputMode {
     ManageMusicFolders,
     AddMusicFolder,
     ConfirmUpdate,
+    ConvertAudio,
+    FullscreenVisualizer,
+}
+
+#[derive(Default)]
+pub struct AudioConversion {
+    pub paths: Vec<PathBuf>,
+    pub settings: crate::conversion::Settings,
+    pub field: usize,
+    pub confirm_replace: bool,
+    pub current: String,
+    pub completed: usize,
+    pub succeeded: usize,
+    pub errors: Vec<String>,
+    pub error_index: usize,
+    pub finished: bool,
+    worker: Option<std::sync::mpsc::Receiver<crate::conversion::Update>>,
+}
+
+impl AudioConversion {
+    pub fn running(&self) -> bool {
+        self.worker.is_some()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -258,6 +291,7 @@ pub struct BulkTagProgress {
 
 pub struct App {
     pub browser: BrowserState,
+    pub audio_conversion: AudioConversion,
     pub audio: AudioEngine,
     pub queue: PlaybackQueue,
     pub collections: Collections,
@@ -676,6 +710,7 @@ impl App {
 
         let mut app = Self {
             browser,
+            audio_conversion: AudioConversion::default(),
             audio,
             queue,
             collections,
@@ -812,6 +847,11 @@ impl App {
         self.library.start_scan(&self.config.music_folders, &self.config.hidden_library_tracks);
     }
 
+    pub fn poll_library_scan(&mut self) {
+        let query = if self.screen == AppScreen::Library && self.search.active { &self.search.query } else { "" };
+        self.library.poll_scan(&self.collections, query, &self.stats);
+    }
+
     pub fn restart_library_watcher(&mut self) {
         self._library_watcher = start_library_watcher(&self.config.music_folders, self.event_tx.clone());
     }
@@ -873,13 +913,17 @@ impl App {
 
     pub fn open_dest_browser(&mut self, is_move: bool) {
         let quick_paths = self.build_quick_paths();
+        #[cfg(unix)]
+        let quick_paths = std::iter::once(("/".to_owned(), PathBuf::from("/")))
+            .chain(quick_paths)
+            .collect();
         let start_dir = if !self.last_operation_dest.is_empty() {
             let p = PathBuf::from(&self.last_operation_dest);
             if p.is_dir() { p } else { self.browser.current_dir.clone() }
         } else {
             self.browser.current_dir.clone()
         };
-        let mut db = DestBrowserState::new(start_dir.clone(), quick_paths, is_move);
+        let mut db = DestBrowserState::new(start_dir.clone(), quick_paths, is_move, true);
         db.navigate_to(start_dir);
         self.dest_browser = Some(db);
         self.input_mode = if is_move { InputMode::MovePath } else { InputMode::CopyPath };
@@ -978,6 +1022,7 @@ impl App {
                         self.m_clear_all_triggered = false;
                     }
                 self.poll_bulk_tag_progress();
+                self.poll_audio_conversion();
                 self.drive_scan_ticks += 1;
                 if self.drive_scan_ticks >= 20 {
                     self.drive_scan_ticks = 0;
@@ -1101,7 +1146,7 @@ impl App {
                 self.update_media_controls();
 
                 if self.library.scan_state == ScanState::Scanning {
-                    self.library.poll_scan();
+                    self.poll_library_scan();
                 }
                 if let Some(deadline) = self.library_rescan_after
                     && std::time::Instant::now() >= deadline {
@@ -1133,8 +1178,10 @@ impl App {
                         let duration = self.stats_tracking.last_duration;
                         if self.stats_tracking.natural_finish || (duration > 0 && elapsed * 10 >= duration * 8) {
                             self.stats.record_play(old_path, elapsed);
+                            self.library.invalidate_history_playlist_counts();
                         } else if elapsed >= 5 {
                             self.stats.record_skip(old_path, elapsed);
+                            self.library.invalidate_history_playlist_counts();
                         }
                         self.stats_tracking.session_listen_secs += elapsed;
                         let _ = self.stats.save();
@@ -1287,7 +1334,9 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.quit();
+            if !self.audio_conversion.running() {
+                self.quit();
+            }
             return;
         }
 
@@ -1296,7 +1345,7 @@ impl App {
             return;
         }
 
-        if self.input_mode == InputMode::Normal
+        if matches!(self.input_mode, InputMode::Normal | InputMode::FullscreenVisualizer)
             && key.code == KeyCode::Char('q') {
                 self.quit();
                 return;
@@ -1383,7 +1432,20 @@ impl App {
             InputMode::ConfirmDeletePlaylist => self.handle_confirm_delete_playlist_key(key),
             InputMode::ManageMusicFolders => self.handle_manage_folders_key(key),
             InputMode::ConfirmUpdate => self.handle_confirm_update_key(key),
+            InputMode::ConvertAudio => self.handle_audio_conversion_key(key),
+            InputMode::FullscreenVisualizer => {
+                if Self::fullscreen_visualizer_key(key) || key.code == KeyCode::Esc {
+                    self.input_mode = InputMode::Normal;
+                } else {
+                    self.handle_shared_playback_key(key);
+                }
+            }
         }
+    }
+
+    fn fullscreen_visualizer_key(key: KeyEvent) -> bool {
+        (matches!(key.code, KeyCode::Char('V')) && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT))
+            || (key.code == KeyCode::Char('v') && key.modifiers == KeyModifiers::SHIFT)
     }
 
     fn handle_normal_key(&mut self, key: KeyEvent) {
@@ -1412,6 +1474,11 @@ impl App {
                 AppScreen::Library if self.library.scan_state == ScanState::Idle => self.scan_library(),
                 _ => {}
             }
+            return;
+        }
+
+        if self.screen == AppScreen::Queue && Self::fullscreen_visualizer_key(key) {
+            self.input_mode = InputMode::FullscreenVisualizer;
             return;
         }
 
@@ -1689,6 +1756,11 @@ impl App {
                     self.browser.shift_start = None;
                 }
                 self.navigate_back();
+            }
+            KeyCode::Char(' ') if self.screen == AppScreen::Browser
+                && key.modifiers == KeyModifiers::SHIFT =>
+            {
+                self.browser.select_folder_files();
             }
             KeyCode::Char(' ') => {
                 if self.screen == AppScreen::Browser && (self.browser.focused_pane == PaneType::Files || self.browser.focused_pane == PaneType::Directories) {
@@ -1998,6 +2070,9 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('x') if self.screen == AppScreen::Browser && key.modifiers.is_empty() => {
+                self.open_audio_conversion();
+            }
             KeyCode::Char('x') => {
                 if self.screen == AppScreen::Queue {
                     self.delete_highlighted_queue_item();
@@ -2102,6 +2177,42 @@ impl App {
     }
 
     fn handle_create_folder_key(&mut self, key: KeyEvent) {
+        if let Some(picker) = &mut self.dest_browser {
+            match key.code {
+                KeyCode::Enter => {
+                    let name = std::ffi::OsStr::new(self.input_value.trim());
+                    if Path::new(name).file_name() != Some(name) {
+                        picker.folder_error = Some("Enter a single folder name.".to_owned());
+                        return;
+                    }
+                    let path = picker.current_dir.join(name);
+                    match std::fs::create_dir(&path) {
+                        Ok(()) => {
+                            if self.browser.current_dir == picker.current_dir {
+                                self.browser.refresh();
+                            }
+                            picker.navigate_to(path);
+                            picker.dir_index = 0;
+                        }
+                        Err(error) => {
+                            picker.folder_error = Some(format!("Could not create folder: {error}"));
+                            return;
+                        }
+                    }
+                }
+                KeyCode::Esc => {}
+                _ => {
+                    picker.folder_error = None;
+                    self.edit_folder_name(key);
+                    return;
+                }
+            }
+            picker.folder_error = None;
+            self.input_mode = if picker.is_move { InputMode::MovePath } else { InputMode::CopyPath };
+            self.input_clear();
+            return;
+        }
+
         match key.code {
             KeyCode::Enter => {
                 let folder_name = self.input_value.trim().to_string();
@@ -2117,27 +2228,19 @@ impl App {
                 self.input_mode = InputMode::Normal;
                 self.input_clear();
             }
-            KeyCode::Backspace => {
-                self.input_delete_before_cursor();
-            }
-            KeyCode::Delete => {
-                self.input_delete_after_cursor();
-            }
-            KeyCode::Left => {
-                self.input_move_left();
-            }
-            KeyCode::Right => {
-                self.input_move_right();
-            }
-            KeyCode::Home => {
-                self.input_cursor = 0;
-            }
-            KeyCode::End => {
-                self.input_cursor = self.input_value.chars().count();
-            }
-            KeyCode::Char(c) => {
-                self.input_insert_char(c);
-            }
+            _ => self.edit_folder_name(key),
+        }
+    }
+
+    fn edit_folder_name(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Backspace => self.input_delete_before_cursor(),
+            KeyCode::Delete => self.input_delete_after_cursor(),
+            KeyCode::Left => self.input_move_left(),
+            KeyCode::Right => self.input_move_right(),
+            KeyCode::Home => self.input_cursor = 0,
+            KeyCode::End => self.input_cursor = self.input_value.chars().count(),
+            KeyCode::Char(c) => self.input_insert_char(c),
             _ => {}
         }
     }
@@ -2498,7 +2601,7 @@ impl App {
             quick_paths.push(("Home".to_owned(), path));
         }
         quick_paths.extend(self.build_quick_paths());
-        let mut picker = DestBrowserState::new(start_dir.clone(), quick_paths, false);
+        let mut picker = DestBrowserState::new(start_dir.clone(), quick_paths, false, false);
         picker.focus = DestBrowserFocus::Dirs;
         picker.navigate_to(start_dir);
         self.dest_browser = Some(picker);
@@ -2533,7 +2636,7 @@ impl App {
                     let path = if picker.dir_index == 0 {
                         picker.current_dir.clone()
                     } else {
-                        picker.dirs[picker.dir_index - 1].clone()
+                        picker.dirs[picker.dir_index - picker.first_dir_index].clone()
                     };
                     self.dest_browser = None;
                     self.input_mode = InputMode::Normal;
@@ -2551,14 +2654,7 @@ impl App {
                 }
             }
             KeyCode::Char('c') | KeyCode::Char('C') if !adding_folder => {
-                if let Some(ref db) = self.dest_browser {
-                    let dest = db.current_dir.clone();
-                    let is_move = db.is_move;
-                    self.dest_browser = None;
-                    self.last_operation_dest = dest.to_string_lossy().into_owned();
-                    self.input_mode = InputMode::Normal;
-                    self.start_file_operation(dest, is_move);
-                }
+                self.confirm_transfer_destination();
             }
             _ => {
                 let is_quick = self.dest_browser
@@ -2609,24 +2705,22 @@ impl App {
                 if let Some(ref mut db) = self.dest_browser { db.move_down(); }
             }
             KeyCode::Enter => {
-                let copy_here = self.dest_browser.as_ref().map(|db| db.dir_index == 0).unwrap_or(false);
-                if copy_here {
-                    if let Some(ref db) = self.dest_browser {
-                        let dest = db.current_dir.clone();
-                        let is_move = db.is_move;
-                        self.dest_browser = None;
-                        self.last_operation_dest = dest.to_string_lossy().into_owned();
-                        self.input_mode = InputMode::Normal;
-                        self.start_file_operation(dest, is_move);
+                if let Some(db) = &mut self.dest_browser
+                    && !db.loading
+                {
+                    match db.dir_index {
+                        0 => self.confirm_transfer_destination(),
+                        1 => {
+                            self.input_clear();
+                            self.input_mode = InputMode::CreateFolder;
+                        }
+                        _ => db.enter_highlighted(),
                     }
-                } else if let Some(ref mut db) = self.dest_browser
-                    && !db.dirs.is_empty() && !db.loading {
-                        db.enter_highlighted();
-                    }
+                }
             }
             KeyCode::Right | KeyCode::Char('l') => {
                 if let Some(ref mut db) = self.dest_browser
-                    && db.dir_index > 0 && !db.dirs.is_empty() && !db.loading {
+                    && !db.loading {
                         db.enter_highlighted();
                     }
             }
@@ -2634,6 +2728,14 @@ impl App {
                 if let Some(ref mut db) = self.dest_browser { db.go_up(); }
             }
             _ => {}
+        }
+    }
+
+    fn confirm_transfer_destination(&mut self) {
+        if let Some(db) = self.dest_browser.take() {
+            self.last_operation_dest = db.current_dir.to_string_lossy().into_owned();
+            self.input_mode = InputMode::Normal;
+            self.start_file_operation(db.current_dir, db.is_move);
         }
     }
 
@@ -3521,6 +3623,104 @@ impl App {
         }
     }
 
+    fn open_audio_conversion(&mut self) {
+        let mut paths = self.get_active_paths();
+        paths.retain(|path| path.is_file() && crate::search::matches_audio_extension(path));
+        if paths.is_empty() {
+            self.notification = Some(("Select or highlight audio files to convert".into(), 80));
+            return;
+        }
+        paths.sort();
+        self.audio_conversion = AudioConversion {
+            paths,
+            settings: crate::conversion::Settings::new(),
+            ..AudioConversion::default()
+        };
+        self.input_mode = InputMode::ConvertAudio;
+    }
+
+    fn handle_audio_conversion_key(&mut self, key: KeyEvent) {
+        use crate::conversion::Settings;
+        let conversion = &mut self.audio_conversion;
+        if conversion.running() {
+            return;
+        }
+        if conversion.finished {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.input_mode = InputMode::Normal,
+                KeyCode::Up => conversion.error_index = conversion.error_index.saturating_sub(1),
+                KeyCode::Down if conversion.error_index + 1 < conversion.errors.len() => {
+                    conversion.error_index += 1;
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc if conversion.confirm_replace => conversion.confirm_replace = false,
+            KeyCode::Esc => self.input_mode = InputMode::Normal,
+            KeyCode::Enter if conversion.settings.replaces_originals() && !conversion.confirm_replace => {
+                conversion.confirm_replace = true;
+            }
+            KeyCode::Enter => {
+                match crate::conversion::start(conversion.paths.clone(), conversion.settings) {
+                    Ok(worker) => conversion.worker = Some(worker),
+                    Err(error) => {
+                        conversion.errors.push(format!("Could not start conversion: {error}"));
+                        conversion.finished = true;
+                    }
+                }
+            }
+            _ if conversion.confirm_replace => {}
+            KeyCode::Up | KeyCode::BackTab => {
+                conversion.field = (conversion.field + Settings::ROWS - 1) % Settings::ROWS;
+            }
+            KeyCode::Down | KeyCode::Tab => conversion.field = (conversion.field + 1) % Settings::ROWS,
+            KeyCode::Left => conversion.settings.change(conversion.field, -1),
+            KeyCode::Right => conversion.settings.change(conversion.field, 1),
+            _ => {}
+        }
+    }
+
+    fn poll_audio_conversion(&mut self) {
+        use crate::conversion::Update;
+        use std::sync::mpsc::TryRecvError;
+        let conversion = &mut self.audio_conversion;
+        let Some(worker) = &conversion.worker else { return };
+        loop {
+            match worker.try_recv() {
+                Ok(Update::Started(name)) => conversion.current = name,
+                Ok(Update::Completed(error)) => {
+                    conversion.completed += 1;
+                    if let Some(error) = error {
+                        conversion.errors.push(error);
+                    } else {
+                        conversion.succeeded += 1;
+                    }
+                }
+                Ok(Update::Finished) => break,
+                Ok(Update::Unavailable(error)) => {
+                    conversion.errors.push(error);
+                    break;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    conversion.errors.push("Conversion worker stopped unexpectedly".into());
+                    break;
+                }
+            }
+        }
+        conversion.worker = None;
+        conversion.finished = true;
+        if conversion.completed > 0 {
+            self.browser.clear_selections();
+            self.browser.refresh();
+            if self.library.scan_state != ScanState::Idle {
+                self.library_rescan_after = Some(std::time::Instant::now());
+            }
+        }
+    }
+
     fn get_active_paths(&self) -> Vec<PathBuf> {
         if !self.browser.selected_paths.is_empty() {
             self.browser.selected_paths.iter().cloned().collect()
@@ -3800,7 +4000,7 @@ impl App {
         }
 
         match self.input_mode {
-            InputMode::Equalizer => {}
+            InputMode::Equalizer | InputMode::ConvertAudio | InputMode::FullscreenVisualizer => {}
             InputMode::SaveEqualizerPreset => {
                 let remaining = 40_usize.saturating_sub(self.input_value.chars().count());
                 for character in content.chars().filter(|character| !character.is_control()).take(remaining) {
@@ -4849,7 +5049,7 @@ impl App {
             }
         }
 
-        self.library.invalidate_duplicates();
+        self.library.invalidate_playlist_data();
         let err_count = progress.total - progress.ok_count;
         let msg = if let Some(ref first_error) = progress.first_error {
             if progress.ok_count > 0 {
@@ -4894,7 +5094,7 @@ impl App {
                     t.track = new_track;
                     t.year = new_year;
                     t.genre = if new_genre.is_empty() { None } else { Some(new_genre) };
-                    self.library.invalidate_duplicates();
+                    self.library.invalidate_playlist_data();
                 }
             }
     }
@@ -4938,9 +5138,10 @@ impl App {
             self.browser.selected_paths.remove(&path);
             self.browser.refresh();
         }
-        self.library.remove_track(&path);
         let query = if self.search.active { &self.search.query } else { "" };
-        self.library.clamp_track_index(&self.collections, query, &self.stats);
+        let previous_paths = self.library.visible_track_paths(&self.collections, query, &self.stats);
+        self.library.remove_track(&path);
+        self.library.restore_track_index(&previous_paths, &self.collections, query, &self.stats);
         self.scan_library();
         let message = if remove_file { LIBRARY_FILE_REMOVED } else { "Track hidden from the Library" };
         self.notification = Some((message.to_owned(), 65));
@@ -5548,7 +5749,7 @@ impl App {
                     if let Some(v) = m.tags.year       { track.year   = Some(v); }
                     if let Some(v) = m.tags.track      { track.track  = Some(v); }
                 }
-                self.library.invalidate_duplicates();
+                self.library.invalidate_playlist_data();
                 // Remove the now-fixed file from the healer list
                 if let Some(actual_idx) = self.healer.current_file_index() {
                     self.healer.files.remove(actual_idx);
@@ -5796,6 +5997,7 @@ mod tests {
         assert_eq!(app.screen, AppScreen::Radio);
         assert_eq!(app.search.query, "6");
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.update = Arc::new(Mutex::new(crate::updater::UpdateProgress::Idle));
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 45)).unwrap();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         let tabs: String = terminal.backend().buffer().content.iter().skip(43 * 160).take(160).map(|c| c.symbol()).collect();
@@ -5842,6 +6044,114 @@ mod tests {
         assert!(matches!(rx.try_recv().unwrap(), AudioCommand::PlayStream(station) if station == STATIONS[1]));
         app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
         assert!(matches!(rx.try_recv().unwrap(), AudioCommand::PlayStream(station) if station == STATIONS[0]));
+    }
+
+    #[test]
+    fn duplicate_selection_and_removal_target_survive_background_scans() {
+        let root = tempfile::tempdir().unwrap();
+        let (tx, _rx) = channel();
+        let mut app = App::new(tx, Some(root.path().into()), None);
+        app.screen = AppScreen::Library;
+        app.collections = Collections::default();
+        app.library.focused_panel = LibraryPanel::Tracks;
+        app.library.playlist_index = LibraryState::playlist_names(&app.collections).len() - 1;
+        let track = |name: &str, title: &str| LibraryTrack {
+            path: root.path().join(name),
+            title: Some(title.to_owned()),
+            artist: None,
+            album: None,
+            track: None,
+            year: None,
+            genre: None,
+            duration_secs: Some(120),
+        };
+        let make_tracks = || vec![
+            track("a-1.mp3", "A"), track("a-2.mp3", "A"),
+            track("b-1.mp3", "B"), track("b-2.mp3", "B"),
+            track("c-1.mp3", "C"), track("c-2.mp3", "C"),
+        ];
+        let run_scan = |app: &mut App, tracks| {
+            app.library.scan_state = ScanState::Scanning;
+            app.library.pending_scan = Some(Arc::new(Mutex::new(Some(tracks))));
+            app.poll_library_scan();
+        };
+        app.library.tracks = make_tracks();
+        for _ in 0..2 {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+
+        let mut tracks = make_tracks();
+        tracks.extend([track("0-1.mp3", "0"), track("0-2.mp3", "0")]);
+        run_scan(&mut app, tracks);
+        let target = root.path().join("b-1.mp3");
+        assert_eq!(app.library.track_index, 4);
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(app.pending_library_removal.as_deref(), Some(target.as_path()));
+
+        let mut tracks = make_tracks();
+        tracks.retain(|track| track.path != target);
+        run_scan(&mut app, tracks);
+        assert_eq!(app.pending_library_removal.as_deref(), Some(target.as_path()));
+        let visible = app.library.visible_tracks(&app.collections, "", &app.stats);
+        assert_eq!(visible[app.library.track_index].path, root.path().join("c-1.mp3"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.pending_library_removal.is_none());
+    }
+
+    #[test]
+    fn player_update_status_has_its_own_row_with_default_background() {
+        use ratatui::{Terminal, backend::TestBackend, style::Color};
+        let root = tempfile::tempdir().unwrap();
+        let (tx, _rx) = channel();
+        let mut app = App::new(tx, Some(root.path().into()), None);
+        app.screen = AppScreen::Queue;
+        app.update = Arc::new(Mutex::new(crate::updater::UpdateProgress::Error("GitHub status code 403".into())));
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 25)).unwrap();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y| (0..120).map(|x| buffer.get(x, y).symbol()).collect::<String>();
+        assert!(row(23).contains("Space/p"));
+        assert!(row(24).contains("Update failed (U to retry): GitHub status code 403"));
+        assert!((0..120).all(|x| buffer.get(x, 24).bg == Color::Reset));
+    }
+
+    #[test]
+    fn fullscreen_visualizer_uses_the_window_and_keeps_the_player_queue() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let root = tempfile::tempdir().unwrap();
+        let (tx, _rx) = channel();
+        let mut app = App::new(tx, Some(root.path().into()), None);
+        app.screen = AppScreen::Queue;
+        app.queue.items = vec!["first.mp3".into(), "second.mp3".into()];
+        app.queue_selected_index = 1;
+        app.audio.shared_state.lock().unwrap().visualizer_data.fill(1.0);
+
+        let toggle = KeyEvent::new(KeyCode::Char('V'), KeyModifiers::SHIFT);
+        app.handle_key(toggle);
+        assert_eq!(app.input_mode, InputMode::FullscreenVisualizer);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        app.config.visualizer_mode = VisualizerMode::Spectrum;
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer.get(0, 29).symbol(), "█");
+        assert_eq!(buffer.get(99, 29).symbol(), "█");
+        assert!(buffer.content.iter().all(|cell| cell.symbol() == "█" || cell.symbol() == " "));
+
+        for mode in [VisualizerMode::Mirror, VisualizerMode::Waveform, VisualizerMode::SignalLevels] {
+            app.config.visualizer_mode = mode;
+            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        }
+
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(app.queue.items.len(), 2);
+        assert_eq!(app.queue_selected_index, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.screen, AppScreen::Queue);
+        app.handle_key(toggle);
+        app.handle_key(toggle);
+        assert_eq!(app.input_mode, InputMode::Normal);
     }
 
     #[test]
@@ -5903,6 +6213,7 @@ mod tests {
             author: "Publisher".into(), url: "https://example.com/feed".into() });
         app.podcasts.shows.push(crate::podcasts::Show { title: "Search Example".into(),
             author: "Publisher".into(), url: "https://example.com/search".into() });
+        app.podcasts.results_query = "Science podcasts".to_owned();
         for (width, height) in [(45, 12), (160, 45)] {
             let backend = ratatui::backend::TestBackend::new(width, height);
             let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -5913,8 +6224,23 @@ mod tests {
             if width >= 100 {
                 assert!(text.contains("Subscriptions"));
                 assert!(text.contains("Subscribed Example"));
+                assert!(text.contains("Science podcasts"));
                 assert!(text.contains("Search Example"));
             }
+
+            app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+            app.handle_paste("Astronomy".into());
+            terminal.draw(|frame| crate::ui::render(frame, &mut app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let discovery_line: String = (0..width).map(|x| buffer.get(x, 1).symbol()).collect();
+            let expected = if width >= 100 { " / Astronomy" } else { " / stronomy" };
+            assert!(discovery_line.contains(expected), "{discovery_line}");
+            if width >= 100 {
+                let result_line: String = (0..width).map(|x| buffer.get(x, 2).symbol()).collect();
+                assert!(result_line.contains("Search Example"), "{result_line}");
+            }
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert_eq!(app.podcasts.results_query, "Science podcasts");
         }
         app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
         assert_eq!(app.screen, AppScreen::Radio);

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.5 — 2026-12-12
+
+- Use Shift+Space in the Browser to select the files directly inside the highlighted folder or the highlighted file’s folder.
+- Browse from the filesystem root and create folders in the copy and move destination pickers.
+- Convert audio files to MP3, WAV, FLAC, or M4A from the Browser using FFmpeg.
+- Open a fullscreen player visualizer with Shift+V.
+- See folder sizes and playlist counts. Preserve the selected duplicate track during background Library scans.
+
 ## 1.0.4 — 2026-12-07
 
 - Browse for music folders directly from the Library.

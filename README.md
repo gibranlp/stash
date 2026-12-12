@@ -102,6 +102,10 @@ Stash creates `~/Podcasts` when you open this tab. Episodes go into named podcas
 
 In Browser, press `Enter` on a folder to replace the playback queue with all music inside it, including subfolders, and start playback. Shuffle follows the displayed randomized order when enabled. Use the arrow keys to expand and collapse folders without starting playback. Folders without music leave the current queue playing.
 
+In Browser, press `x` to convert the highlighted audio file or the selected audio files. Choose MP3, WAV, FLAC, or M4A (AAC), then set the bitrate, WAV bit depth, or FLAC compression level. You can also change the sample rate and channel count. Use Up/Down to select a setting, Left/Right to change it, and Enter to continue. Conversion requires `ffmpeg` on your PATH. Outputs contain the first audio stream and compatible tags. Embedded artwork is omitted.
+
+**Keep originals** writes copies alongside the source files and uses numbered names when needed. **Replace originals** asks for confirmation and replaces each source only after its conversion succeeds. If the target filename belongs to another file, Stash leaves both existing files in place and reports the conflict.
+
 In the playback queue, `Insert` marks or unmarks a song, `Shift+Up` / `Shift+Down` select songs as you move, and `*` selects or deselects the visible list. Press `c` to copy marked songs using the destination browser, then `c` again to confirm the destination. With no songs marked, it copies the highlighted song. Marked songs remain selected across searches and shuffle changes; copying includes all marked songs still in the queue.
 
 Tabs use the same order everywhere: **1 Browser · 2 Player · 3 Radio · 4 Podcasts · 5 Library · 6 Healer**. Tab numbers do not switch screens while you are typing in a search field or dialog.
@@ -115,3 +119,5 @@ Use `f` to favorite a radio station or subscribe to a podcast; `F` filters radio
 In Library, select **Duplicated** and press Tab to focus the tracks. Candidates share a title and artist after case and whitespace normalization, and their durations are within two seconds. Untagged tracks can use the filename for their title. Each candidate shows its filename, duration, and selected file path so you can review copies before removing one.
 
 Press `d` or Delete on a track to review removal options. Press `h` to hide it from the Library across scans, or `t` to move its file to Trash on Linux (permanently delete it on other platforms). Press Esc to cancel. To restore hidden tracks to the index, press `F` then `r` in Library. `r` cycles repeat for tracks/episodes and `z` shuffles the Player queue; unavailable live-radio operations show a notice. `v` cycles the visualizer in Player/Radio, and `[` / `]` adjust its decay (`<` / `>` remain aliases). Browser selection/file operations and Healer editing retain their contextual keys.
+
+In Player, press `Shift+V` to fill the terminal window with the visualizer. Press `Shift+V` again or `Esc` to return to the Player. Playback shortcuts work in either view.

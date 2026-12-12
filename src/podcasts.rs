@@ -83,7 +83,7 @@ enum Job {
     },
 }
 enum ResultData {
-    Search(Vec<Show>),
+    Search { query: String, shows: Vec<Show> },
     Feed(Feed),
     Download(PathBuf, bool),
 }
@@ -93,6 +93,7 @@ pub struct PodcastState {
     pub subscriptions: Vec<Show>,
     pub shows: Vec<Show>,
     pub search_results: bool,
+    pub results_query: String,
     pub show_index: usize,
     pub episode_index: usize,
     pub focus: PodcastPane,
@@ -134,7 +135,7 @@ impl PodcastState {
         let total = Arc::new(AtomicU64::new(0));
         let (done, size) = (progress.clone(), total.clone());
         let worker = LatestLoader::new(move |job| match job {
-            Job::Search(query) => search(query).map(ResultData::Search),
+            Job::Search(query) => search(query).map(|shows| ResultData::Search { query: query.clone(), shows }),
             Job::Feed(url) => load_feed(&worker_root, url).map(ResultData::Feed),
             Job::Download {
                 show,
@@ -148,6 +149,7 @@ impl PodcastState {
             shows: Vec::new(),
             subscriptions,
             search_results: false,
+            results_query: String::new(),
             show_index: 0,
             episode_index: 0,
             focus: PodcastPane::Subscriptions,
@@ -210,7 +212,8 @@ impl PodcastState {
                 self.subscribe_after_load = false;
                 self.message = format!("Podcast error: {e}");
             }
-            Ok(ResultData::Search(shows)) => {
+            Ok(ResultData::Search { query, shows }) => {
+                self.results_query = query;
                 self.shows = shows;
                 self.search_results = true;
                 self.show_index = 0;

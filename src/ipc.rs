@@ -51,7 +51,7 @@ fn handle(app: &mut App, request: &Value) -> Result<Value, String> {
         return Ok(native_snapshot(app, request));
     }
     if app.library.scan_state == ScanState::Idle { app.scan_library(); }
-    app.library.poll_scan();
+    app.poll_library_scan();
     let query = request["query"].as_str().unwrap_or("");
     match request["action"].as_str().unwrap_or("snapshot") {
         "snapshot" => {},

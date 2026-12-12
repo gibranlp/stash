@@ -7,6 +7,7 @@ mod automount;
 mod browser;
 mod collections;
 mod config;
+mod conversion;
 mod discord;
 mod equalizer;
 mod events;
@@ -33,6 +34,7 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, BeginSynchronizedUpdate, EndSynchronizedUpdate},
     cursor::{Hide, Show},
+    event::{DisableBracketedPaste, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use app::App;
@@ -82,11 +84,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Ojo con esto: si truena el programa, hay que dejar el terminal como estaba
     // o se queda cagado sin echo ni nada
+    static KEYBOARD_ENHANCED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
-        let _ = execute!(io::stdout(), EndSynchronizedUpdate, crossterm::event::DisableBracketedPaste);
+        let _ = execute!(io::stdout(), EndSynchronizedUpdate, DisableBracketedPaste);
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
+        if KEYBOARD_ENHANCED.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        }
         let _ = execute!(stdout, LeaveAlternateScreen, Show);
         original_hook(panic_info);
     }));
@@ -147,6 +154,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let initial_path = args.iter().skip(1).find(|argument| argument.as_str() != "--client").map(PathBuf::from);
 
+    #[cfg(unix)]
+    let keyboard_enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    #[cfg(not(unix))]
+    let keyboard_enhanced = false;
+
+    if keyboard_enhanced {
+        execute!(
+            terminal.backend_mut(),
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+            )
+        )?;
+        KEYBOARD_ENHANCED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     let (tx, rx) = channel();
 
     events::spawn_event_handler(tx.clone());
@@ -158,7 +181,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(view) => Some(view),
             Err(error) => {
                 disable_raw_mode()?;
-                execute!(terminal.backend_mut(), LeaveAlternateScreen, Show)?;
+                if keyboard_enhanced {
+                    execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags)?;
+                }
+                execute!(terminal.backend_mut(), DisableBracketedPaste, LeaveAlternateScreen, Show)?;
                 return Err(error);
             }
         }
@@ -226,10 +252,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     } else { Ok(()) };
 
+    if keyboard_enhanced {
+        execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags)?;
+    }
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
-        crossterm::event::DisableBracketedPaste,
+        DisableBracketedPaste,
         LeaveAlternateScreen,
         Show
     )?;

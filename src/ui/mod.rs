@@ -158,10 +158,17 @@ pub fn render(f: &mut Frame, app: &mut App) {
     // helper below (many take no `App` at all — popups, the help screen, ...) can
     // read it via `crate::theme::current()`.
     crate::theme::set_current(app.theme);
+    if app.input_mode == InputMode::FullscreenVisualizer {
+        let audio = app.audio.shared_state.lock().unwrap().clone();
+        render_visualizer(f, f.size(), &audio, app.config.visualizer_mode, app.config.visualizer_decay, true);
+        return;
+    }
     let playing = app.audio.shared_state.lock().unwrap().status == PlaybackStatus::Playing;
     app.vinyl_clock.update(std::time::Instant::now(), playing);
     let show_player_and_vis = app.shows_player();
     let show_header = app.screen == AppScreen::Browser;
+    let update_state = app.update.lock().unwrap().clone();
+    let show_update_status = !matches!(update_state, crate::updater::UpdateProgress::Idle);
 
     // El layout cambia dependiendo de si estamos en la pantalla del queue o no
     let constraints = if show_player_and_vis {
@@ -170,6 +177,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
             Constraint::Min(5),
             Constraint::Length(5),
             Constraint::Length(2),
+            Constraint::Length(u16::from(show_update_status)),
         ]
     } else if show_header {
         vec![
@@ -329,6 +337,11 @@ pub fn render(f: &mut Frame, app: &mut App) {
 
             let file_window = centered_list_window(files_to_render.len(), file_index_to_use,
                 tree_area.height.saturating_sub(2) as usize);
+            app.browser.folder_sizes.request(
+                files_to_render[file_window.clone()].iter()
+                    .filter(|file| file.is_dir)
+                    .map(|file| file.path.as_path()),
+            );
             let file_list_items: Vec<ListItem> = files_to_render
                 .iter()
                 .enumerate()
@@ -398,18 +411,34 @@ pub fn render(f: &mut Frame, app: &mut App) {
                         Style::default().fg(crate::theme::current().foreground)
                     };
 
-                    let size_str = if file.is_dir {
-                        "DIR".to_string()
+                    let theme = crate::theme::current();
+                    let (dir_label, size, size_color) = if file.is_dir {
+                        match app.browser.folder_sizes.get(&file.path) {
+                            Some(Some(bytes)) => ("DIR ", compact_folder_size(bytes), theme.accent),
+                            Some(None) => ("DIR ", "?".to_owned(), theme.muted),
+                            None => ("DIR ", "…".to_owned(), theme.muted),
+                        }
                     } else {
-                        format_size(file.size)
+                        ("", format_size(file.size), theme.accent)
                     };
 
+                    let available = usize::from(tree_area.width).saturating_sub(8);
+                    let (dir_label, size) = if file.is_dir && dir_label.width() + size.width() > available {
+                        ("DIR", String::new())
+                    } else {
+                        (dir_label, size)
+                    };
+                    let size_width = dir_label.width() + size.width();
+                    let name_width = available.saturating_sub(size_width + 1);
+                    let display_name = truncate_cells(&display_name, name_width);
+                    let padding = available.saturating_sub(display_name.width() + size_width);
                     ListItem::new(Line::from(vec![
                         Span::styled(prefix, if is_highlighted || is_in_range { Style::default().fg(crate::theme::current().accent) } else { Style::default() }),
                         Span::styled(select_marker, select_style),
-                        Span::styled(display_name.clone(), filename_style),
-                        Span::raw(" ".repeat(tree_area.width.saturating_sub(8 + display_name.width() as u16 + size_str.width() as u16) as usize)),
-                        Span::styled(size_str, Style::default().fg(crate::theme::current().muted)),
+                        Span::styled(display_name, filename_style),
+                        Span::raw(" ".repeat(padding)),
+                        Span::styled(dir_label, Style::default().fg(theme.muted)),
+                        Span::styled(size, Style::default().fg(size_color)),
                     ]))
                 })
                 .collect();
@@ -990,249 +1019,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         let player_text = player_lines;
 
         if let Some(vis_area) = vis_rect {
-        let bars = audio_state.visualizer_data.clone();
-        let visualizer_height = (vis_area.height.saturating_sub(2) as usize).max(3);
-
-        // Interpolamos las barras del visualizador para que llenen el ancho disponible de la terminal
-        let available_width = vis_area.width.saturating_sub(2);
-        let target_bars = (available_width / 2) as usize;
-
-        let interpolate = |src: &[f32]| -> Vec<f32> {
-            if target_bars == 0 || src.is_empty() { return Vec::new(); }
-            let src_len = src.len();
-            if target_bars == 1 { return vec![src[0]]; }
-            (0..target_bars).map(|j| {
-                let src_idx = (j as f32 / (target_bars - 1) as f32) * (src_len - 1) as f32;
-                let idx_low = src_idx.floor() as usize;
-                let idx_high = src_idx.ceil() as usize;
-                let weight = src_idx - idx_low as f32;
-                if idx_low < src_len && idx_high < src_len {
-                    (1.0 - weight) * src[idx_low] + weight * src[idx_high]
-                } else {
-                    src[idx_low.min(src_len - 1)]
-                }
-            }).collect()
-        };
-
-        let interpolated_bars = interpolate(&bars);
-
-        let num_bars = interpolated_bars.len();
-        let mode_name = match app.config.visualizer_mode {
-            VisualizerMode::Spectrum => "Spectrum",
-            VisualizerMode::Mirror => "Mirror",
-            VisualizerMode::Waveform => "Waveform",
-            VisualizerMode::SignalLevels => "VU Meters",
-        };
-        let vis_title = format!(
-            " Visualizer (Mode: {} | Decay: {:.2}) ",
-            mode_name,
-            app.config.visualizer_decay
-        );
-
-        // A continuous, smoothly interpolated spectrum on each side, with the
-        // usually quieter high frequencies meeting in the middle.
-        let curve = balanced_spectrum_curve(&bars, available_width as usize);
-
-        let vis_para = match app.config.visualizer_mode {
-            VisualizerMode::Spectrum => {
-                let chars = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-                let mut lines = vec![String::new(); visualizer_height];
-                for row in 0..visualizer_height {
-                    let row_floor = row as f32;
-                    let line: String = curve.iter().map(|&val| {
-                        let scaled = val * visualizer_height as f32;
-                        if scaled >= row_floor + 1.0 {
-                            '█'
-                        } else if scaled > row_floor {
-                            chars[(((scaled - row_floor) * 8.0).round() as usize).min(8)]
-                        } else {
-                            ' '
-                        }
-                    }).collect();
-                    lines[visualizer_height - 1 - row] = line;
-                }
-
-                Paragraph::new(
-                    lines
-                        .iter()
-                        .enumerate()
-                        .map(|(row_idx, l)| {
-                            // Cava-style gradient: top rows hot (error), bottom rows cool (accent)
-                            let t = row_idx as f32 / (visualizer_height as f32 - 1.0);
-                            let color = if t < 0.33 {
-                                crate::theme::current().error
-                            } else if t < 0.5 {
-                                crate::theme::current().warning
-                            } else if t < 0.83 {
-                                crate::theme::current().success
-                            } else {
-                                crate::theme::current().accent
-                            };
-                            Line::from(Span::styled(l.clone(), Style::default().fg(color)))
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            }
-            VisualizerMode::Mirror => {
-                // The same smooth curve, grown up and down from the middle row so the
-                // spectrum forms one symmetric shape. The lower half needs cells filled
-                // from the top, which Unicode only offers as eighths from the bottom, so
-                // those cells draw the complementary lower block reversed: the glyph takes
-                // the terminal background and the rest of the cell takes the color.
-                let chars = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-                let height = visualizer_height;
-                let odd = height % 2 == 1;
-                let half = height / 2;
-                let theme = crate::theme::current();
-                // Color is a 2D gradient through the SpectrumOS palette: the hue sweeps
-                // from the outside edges (bass) to the center (treble), and toward the tips, while
-                // cells hugging the center line sink toward the background for depth. Every
-                // stop comes from the live palette, so it follows wallpaper/theme changes.
-                let stops = [theme.accent, theme.accent_alt, theme.error, theme.warning, theme.success];
-                let half_width = ((curve.len().saturating_sub(1)) / 2).max(1) as f32;
-                let color_at = |x: usize, dist: usize| {
-                    let t = if half == 0 { 0.0 } else { (dist as f32 / half as f32).min(1.0) };
-                    let from_edge = x.min(curve.len().saturating_sub(1).saturating_sub(x));
-                    let pos = (from_edge as f32 / half_width) * 0.75 + t * 0.25;
-                    let hue = palette_ramp(&stops, pos);
-                    mix_color(hue, theme.background, 0.45 * (1.0 - t).powi(2))
-                };
-                let lines: Vec<Line> = (0..height).map(|row| {
-                    // `d`: cells between this row and the center (0 = touching it).
-                    let upper = row < half;
-                    let d = if upper { half - 1 - row } else { row.saturating_sub(half + odd as usize) };
-                    let dist = if odd && row == half { 0 } else { d + odd as usize };
-                    let spans: Vec<Span> = curve.iter().enumerate().map(|(x, &val)| {
-                        let color = color_at(x, dist);
-                        let extent = val * height as f32 / 2.0;
-                        if odd && row == half {
-                            let c = if extent > 0.02 { "█" } else { " " };
-                            return Span::styled(c, Style::default().fg(color));
-                        }
-                        let base = if odd { 0.5 } else { 0.0 };
-                        let fill = (extent - base - d as f32).clamp(0.0, 1.0);
-                        let eighths = ((fill * 8.0).round() as usize).min(8);
-                        if eighths == 0 {
-                            Span::raw(" ")
-                        } else if eighths == 8 {
-                            Span::styled("█", Style::default().fg(color))
-                        } else if upper {
-                            Span::styled(chars[eighths].to_string(), Style::default().fg(color))
-                        } else {
-                            Span::styled(
-                                chars[8 - eighths].to_string(),
-                                Style::default().fg(color).add_modifier(Modifier::REVERSED),
-                            )
-                        }
-                    }).collect();
-                    Line::from(spans)
-                }).collect();
-                Paragraph::new(lines)
-            }
-            VisualizerMode::Waveform => {
-                let mut lines = vec![String::new(); visualizer_height];
-                let padding_str = if num_bars > 0 {
-                    let bar_width_total = num_bars * 2;
-                    let padding_width = vis_area.width.saturating_sub(bar_width_total as u16 + 2) / 2;
-                    " ".repeat(padding_width as usize)
-                } else {
-                    String::new()
-                };
-
-                if num_bars > 0 {
-                    let center = (visualizer_height as f32 - 1.0) / 2.0;
-                    let max_dist = center;
-                    for (row, line_str) in lines.iter_mut().enumerate() {
-                        let mut line = String::new();
-                        for &val in &interpolated_bars {
-                            let dist = (row as f32 - center).abs();
-                            let scaled_val = (val * (max_dist + 0.5)).min(max_dist);
-                            if scaled_val >= dist {
-                                line.push_str("█ ");
-                            } else {
-                                line.push_str("  ");
-                            }
-                        }
-                        *line_str = line;
-                    }
-                }
-
-                Paragraph::new(
-                    lines
-                        .iter()
-                        .enumerate()
-                        .map(|(row_idx, l)| {
-                            let center = (visualizer_height as f32 - 1.0) / 2.0;
-                            let dist_from_center = (row_idx as f32 - center).abs();
-                            let t = dist_from_center / center;
-                            let color = if t > 0.5 {
-                                crate::theme::current().error
-                            } else if t > 0.25 {
-                                crate::theme::current().warning
-                            } else {
-                                crate::theme::current().accent
-                            };
-                            Line::from(vec![
-                                Span::raw(padding_str.clone()),
-                                Span::styled(l.clone(), Style::default().fg(color).add_modifier(Modifier::BOLD)),
-                            ])
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            }
-            VisualizerMode::SignalLevels => {
-                let meter_width = (available_width as usize).saturating_sub(8);
-
-                let left_val = (audio_state.left_level * 1.3).min(1.0);
-                let right_val = (audio_state.right_level * 1.3).min(1.0);
-
-                let left_filled = (left_val * meter_width as f32) as usize;
-                let right_filled = (right_val * meter_width as f32) as usize;
-
-                // Closure que arma una línea de VU meter con colores verde/amarillo/rojo según nivel
-                let build_vu_line = |prefix: &'static str, filled: usize| {
-                    let mut spans = vec![
-                        Span::styled(prefix, Style::default().fg(crate::theme::current().foreground).add_modifier(Modifier::BOLD)),
-                        Span::styled(" [", Style::default().fg(crate::theme::current().muted)),
-                    ];
-
-                    let green_cutoff = (meter_width * 70) / 100;
-                    let yellow_cutoff = (meter_width * 90) / 100;
-
-                    for idx in 0..meter_width {
-                        if idx < filled {
-                            let color = if idx < green_cutoff {
-                                crate::theme::current().success
-                            } else if idx < yellow_cutoff {
-                                crate::theme::current().warning
-                            } else {
-                                crate::theme::current().error
-                            };
-                            spans.push(Span::styled("█", Style::default().fg(color)));
-                        } else {
-                            spans.push(Span::styled(" ", Style::default().fg(crate::theme::current().muted)));
-                        }
-                    }
-                    spans.push(Span::styled("]", Style::default().fg(crate::theme::current().muted)));
-                    Line::from(spans)
-                };
-
-                Paragraph::new(vec![
-                    Line::from(""),
-                    build_vu_line("L ", left_filled),
-                    build_vu_line("R ", right_filled),
-                    Line::from(""),
-                ])
-            }
-        }
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(crate::theme::current().muted))
-                .title(vis_title),
-        );
-        f.render_widget(vis_para, vis_area);
+            render_visualizer(f, vis_area, &audio_state, app.config.visualizer_mode, app.config.visualizer_decay, false);
         }
 
         let player_widget = Paragraph::new(player_text).block(
@@ -1262,7 +1049,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         let mut actions = vec![key(" Space/p "), label(" ▶/Ⅱ "), key(" s "), label(" ■ "),
             key(" n/b "), label(" »/« "), key(" +/- "), label(" ♪ "), key(" / "), label(" ⌕ ")];
         match app.screen {
-            AppScreen::Queue => actions.extend([key(" r/z "), label(" ↻/⤨ "), key(" v "), label(" ▂▄▆ ")]),
+            AppScreen::Queue => actions.extend([key(" r/z "), label(" ↻/⤨ "), key(" v "), label(" ▂▄▆ "), key(" V "), label(" Fullscreen ")]),
             AppScreen::Radio => actions.extend([key(" f/F "), label(" ★/≡ "), key(" v "), label(" ▂▄▆ ")]),
             AppScreen::Podcasts => actions.extend([key(" f/F "), label(" ★/≡ "), key(" R "), label(" ↻ "),
                 key(" o "), label(" ↕ "), key(" a "), label(" +↗ "), key(" d "), label(" ↓ ")]),
@@ -1272,7 +1059,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
     } else {
         match app.screen {
             AppScreen::Browser => vec![key(" Space "), label(" ✓ "), key(" Q "), label(" ▶ "),
-                key(" v "), label(" ⧉ "), key(" a "), label(" ≡ "), key(" / "), label(" ⌕ "), key(" ? "), label(" ? ")],
+                key(" v "), label(" ⧉ "), key(" x "), label(" Convert "), key(" a "), label(" ≡ "), key(" / "), label(" ⌕ "), key(" ? "), label(" ? ")],
             AppScreen::Library => vec![key(" Tab "), label(" ▥ "), key(" Enter "), label(" ▶▶ "),
                 key(" e "), label(" ✎ "), key(" o "), label(" ↕ "), key(" / "), label(" ⌕ "), key(" ? "), label(" ? ")],
             AppScreen::Healer => vec![key(" s "), label(" ⌕ "), key(" l "), label(" ↗ "),
@@ -1282,8 +1069,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
     };
     f.render_widget(Paragraph::new(vec![Line::from(tabs), Line::from(actions)]), chunks[3]);
 
-    let update_state = app.update.lock().unwrap().clone();
-    if !show_player_and_vis || !matches!(update_state, crate::updater::UpdateProgress::Idle) {
+    if !show_player_and_vis || show_update_status {
         let sep_line = match update_state {
             crate::updater::UpdateProgress::Available { ref release } => Line::from(vec![
                 Span::styled("─── ", Style::default().fg(crate::theme::current().muted)),
@@ -1291,7 +1077,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
                     format!("New version {} available ", release.version),
                     Style::default().fg(crate::theme::current().warning),
                 ),
-                Span::styled(" U ", Style::default().fg(crate::theme::current().background).bg(crate::theme::current().warning)),
+                Span::styled(" U ", Style::default().fg(crate::theme::current().warning).add_modifier(Modifier::BOLD)),
                 Span::styled(" Update ", Style::default().fg(crate::theme::current().warning)),
                 Span::styled(" ───", Style::default().fg(crate::theme::current().muted)),
             ]),
@@ -1326,14 +1112,14 @@ pub fn render(f: &mut Frame, app: &mut App) {
                 }
             }
         };
-        let update_area = if show_player_and_vis {
-            Rect::new(chunks[3].x, chunks[3].y.saturating_add(1), chunks[3].width, 1)
-        } else { chunks[2] };
+        let update_area = if show_player_and_vis { chunks[4] } else { chunks[2] };
         f.render_widget(Paragraph::new(sep_line), update_area);
     }
 
     // Los overlays/diálogos van siempre al último para que queden encima de todo
-    if app.input_mode == InputMode::Equalizer {
+    if app.input_mode == InputMode::ConvertAudio {
+        render_audio_conversion(f, &app.audio_conversion);
+    } else if app.input_mode == InputMode::Equalizer {
         render_equalizer_popup(f, app);
     } else if app.input_mode == InputMode::SaveEqualizerPreset {
         let label = app.equalizer_message.as_deref().unwrap_or("Preset name (same name replaces your preset):");
@@ -1353,7 +1139,13 @@ pub fn render(f: &mut Frame, app: &mut App) {
     } else if app.input_mode == InputMode::Rename {
         render_input_popup(f, " Rename Item ", "Enter new name:", &app.input_value, app.input_cursor);
     } else if app.input_mode == InputMode::CreateFolder {
-        render_input_popup(f, " Create Folder ", "Enter folder name:", &app.input_value, app.input_cursor);
+        if app.dest_browser.is_some() {
+            render_dest_browser_popup(f, app);
+        }
+        let label = app.dest_browser.as_ref()
+            .and_then(|picker| picker.folder_error.as_deref())
+            .unwrap_or("Enter folder name:");
+        render_input_popup(f, " Create Folder ", label, &app.input_value, app.input_cursor);
     } else if app.input_mode == InputMode::AddToCollectionList {
         render_add_to_collection_popup(f, app);
     } else if app.input_mode == InputMode::ConfirmDeletePlaylist {
@@ -1406,6 +1198,260 @@ pub fn render(f: &mut Frame, app: &mut App) {
     }
 }
 
+fn render_visualizer(
+    f: &mut Frame,
+    vis_area: Rect,
+    audio_state: &crate::audio::AudioSharedState,
+    mode: VisualizerMode,
+    decay: f32,
+    fullscreen: bool,
+) {
+    if vis_area.is_empty() {
+        return;
+    }
+    let bars = &audio_state.visualizer_data;
+    let border = if fullscreen { 0 } else { 2 };
+    let height = usize::from(vis_area.height.saturating_sub(border));
+    let visualizer_height = if fullscreen { height } else { height.max(3) };
+
+    // Interpolamos las barras del visualizador para que llenen el ancho disponible de la terminal
+    let available_width = vis_area.width.saturating_sub(border);
+    let target_bars = (available_width / 2) as usize;
+
+    let interpolate = |src: &[f32]| -> Vec<f32> {
+        if target_bars == 0 || src.is_empty() { return Vec::new(); }
+        let src_len = src.len();
+        if target_bars == 1 { return vec![src[0]]; }
+        (0..target_bars).map(|j| {
+            let src_idx = (j as f32 / (target_bars - 1) as f32) * (src_len - 1) as f32;
+            let idx_low = src_idx.floor() as usize;
+            let idx_high = src_idx.ceil() as usize;
+            let weight = src_idx - idx_low as f32;
+            if idx_low < src_len && idx_high < src_len {
+                (1.0 - weight) * src[idx_low] + weight * src[idx_high]
+            } else {
+                src[idx_low.min(src_len - 1)]
+            }
+        }).collect()
+    };
+
+    let interpolated_bars = interpolate(bars);
+
+    let num_bars = interpolated_bars.len();
+    let mode_name = match mode {
+        VisualizerMode::Spectrum => "Spectrum",
+        VisualizerMode::Mirror => "Mirror",
+        VisualizerMode::Waveform => "Waveform",
+        VisualizerMode::SignalLevels => "VU Meters",
+    };
+    // A continuous, smoothly interpolated spectrum on each side, with the
+    // usually quieter high frequencies meeting in the middle.
+    let curve = balanced_spectrum_curve(bars, available_width as usize);
+
+    let vis_para = match mode {
+        VisualizerMode::Spectrum => {
+            let chars = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+            let mut lines = vec![String::new(); visualizer_height];
+            for row in 0..visualizer_height {
+                let row_floor = row as f32;
+                let line: String = curve.iter().map(|&val| {
+                    let scaled = val * visualizer_height as f32;
+                    if scaled >= row_floor + 1.0 {
+                        '█'
+                    } else if scaled > row_floor {
+                        chars[(((scaled - row_floor) * 8.0).round() as usize).min(8)]
+                    } else {
+                        ' '
+                    }
+                }).collect();
+                lines[visualizer_height - 1 - row] = line;
+            }
+
+            Paragraph::new(
+                lines
+                    .iter()
+                    .enumerate()
+                    .map(|(row_idx, l)| {
+                        // Cava-style gradient: top rows hot (error), bottom rows cool (accent)
+                        let t = row_idx as f32 / (visualizer_height.saturating_sub(1).max(1) as f32);
+                        let color = if t < 0.33 {
+                            crate::theme::current().error
+                        } else if t < 0.5 {
+                            crate::theme::current().warning
+                        } else if t < 0.83 {
+                            crate::theme::current().success
+                        } else {
+                            crate::theme::current().accent
+                        };
+                        Line::from(Span::styled(l.clone(), Style::default().fg(color)))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
+        VisualizerMode::Mirror => {
+            // The same smooth curve, grown up and down from the middle row so the
+            // spectrum forms one symmetric shape. The lower half needs cells filled
+            // from the top, which Unicode only offers as eighths from the bottom, so
+            // those cells draw the complementary lower block reversed: the glyph takes
+            // the terminal background and the rest of the cell takes the color.
+            let chars = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+            let height = visualizer_height;
+            let odd = height % 2 == 1;
+            let half = height / 2;
+            let theme = crate::theme::current();
+            // Color is a 2D gradient through the SpectrumOS palette: the hue sweeps
+            // from the outside edges (bass) to the center (treble), and toward the tips, while
+            // cells hugging the center line sink toward the background for depth. Every
+            // stop comes from the live palette, so it follows wallpaper/theme changes.
+            let stops = [theme.accent, theme.accent_alt, theme.error, theme.warning, theme.success];
+            let half_width = ((curve.len().saturating_sub(1)) / 2).max(1) as f32;
+            let color_at = |x: usize, dist: usize| {
+                let t = if half == 0 { 0.0 } else { (dist as f32 / half as f32).min(1.0) };
+                let from_edge = x.min(curve.len().saturating_sub(1).saturating_sub(x));
+                let pos = (from_edge as f32 / half_width) * 0.75 + t * 0.25;
+                let hue = palette_ramp(&stops, pos);
+                mix_color(hue, theme.background, 0.45 * (1.0 - t).powi(2))
+            };
+            let lines: Vec<Line> = (0..height).map(|row| {
+                // `d`: cells between this row and the center (0 = touching it).
+                let upper = row < half;
+                let d = if upper { half - 1 - row } else { row.saturating_sub(half + odd as usize) };
+                let dist = if odd && row == half { 0 } else { d + odd as usize };
+                let spans: Vec<Span> = curve.iter().enumerate().map(|(x, &val)| {
+                    let color = color_at(x, dist);
+                    let extent = val * height as f32 / 2.0;
+                    if odd && row == half {
+                        let c = if extent > 0.02 { "█" } else { " " };
+                        return Span::styled(c, Style::default().fg(color));
+                    }
+                    let base = if odd { 0.5 } else { 0.0 };
+                    let fill = (extent - base - d as f32).clamp(0.0, 1.0);
+                    let eighths = ((fill * 8.0).round() as usize).min(8);
+                    if eighths == 0 {
+                        Span::raw(" ")
+                    } else if eighths == 8 {
+                        Span::styled("█", Style::default().fg(color))
+                    } else if upper {
+                        Span::styled(chars[eighths].to_string(), Style::default().fg(color))
+                    } else {
+                        Span::styled(
+                            chars[8 - eighths].to_string(),
+                            Style::default().fg(color).add_modifier(Modifier::REVERSED),
+                        )
+                    }
+                }).collect();
+                Line::from(spans)
+            }).collect();
+            Paragraph::new(lines)
+        }
+        VisualizerMode::Waveform => {
+            let mut lines = vec![String::new(); visualizer_height];
+            let padding_str = if num_bars > 0 {
+                let bar_width_total = num_bars * 2;
+                let padding_width = available_width.saturating_sub(bar_width_total as u16) / 2;
+                " ".repeat(padding_width as usize)
+            } else {
+                String::new()
+            };
+
+            if num_bars > 0 {
+                let center = (visualizer_height as f32 - 1.0) / 2.0;
+                let max_dist = center;
+                for (row, line_str) in lines.iter_mut().enumerate() {
+                    let mut line = String::new();
+                    for &val in &interpolated_bars {
+                        let dist = (row as f32 - center).abs();
+                        let scaled_val = (val * (max_dist + 0.5)).min(max_dist);
+                        if scaled_val >= dist {
+                            line.push_str("█ ");
+                        } else {
+                            line.push_str("  ");
+                        }
+                    }
+                    *line_str = line;
+                }
+            }
+
+            Paragraph::new(
+                lines
+                    .iter()
+                    .enumerate()
+                    .map(|(row_idx, l)| {
+                        let center = (visualizer_height as f32 - 1.0) / 2.0;
+                        let dist_from_center = (row_idx as f32 - center).abs();
+                        let t = dist_from_center / center.max(1.0);
+                        let color = if t > 0.5 {
+                            crate::theme::current().error
+                        } else if t > 0.25 {
+                            crate::theme::current().warning
+                        } else {
+                            crate::theme::current().accent
+                        };
+                        Line::from(vec![
+                            Span::raw(padding_str.clone()),
+                            Span::styled(l.clone(), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                        ])
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
+        VisualizerMode::SignalLevels => {
+            let meter_width = (available_width as usize).saturating_sub(8);
+
+            let left_val = (audio_state.left_level * 1.3).min(1.0);
+            let right_val = (audio_state.right_level * 1.3).min(1.0);
+
+            let left_filled = (left_val * meter_width as f32) as usize;
+            let right_filled = (right_val * meter_width as f32) as usize;
+
+            // Closure que arma una línea de VU meter con colores verde/amarillo/rojo según nivel
+            let build_vu_line = |prefix: &'static str, filled: usize| {
+                let mut spans = vec![
+                    Span::styled(prefix, Style::default().fg(crate::theme::current().foreground).add_modifier(Modifier::BOLD)),
+                    Span::styled(" [", Style::default().fg(crate::theme::current().muted)),
+                ];
+
+                let green_cutoff = (meter_width * 70) / 100;
+                let yellow_cutoff = (meter_width * 90) / 100;
+
+                for idx in 0..meter_width {
+                    if idx < filled {
+                        let color = if idx < green_cutoff {
+                            crate::theme::current().success
+                        } else if idx < yellow_cutoff {
+                            crate::theme::current().warning
+                        } else {
+                            crate::theme::current().error
+                        };
+                        spans.push(Span::styled("█", Style::default().fg(color)));
+                    } else {
+                        spans.push(Span::styled(" ", Style::default().fg(crate::theme::current().muted)));
+                    }
+                }
+                spans.push(Span::styled("]", Style::default().fg(crate::theme::current().muted)));
+                Line::from(spans)
+            };
+
+            let top_padding = if fullscreen { height.saturating_sub(2) / 2 } else { 1 };
+            let mut lines = vec![Line::from(""); top_padding];
+            lines.push(build_vu_line("L ", left_filled));
+            lines.push(build_vu_line("R ", right_filled));
+            Paragraph::new(lines)
+        }
+    };
+    if fullscreen {
+        f.render_widget(vis_para, vis_area);
+    } else {
+        let vis_title = format!(" Visualizer (Mode: {mode_name} | Decay: {decay:.2}) ");
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(crate::theme::current().muted))
+            .title(vis_title);
+        f.render_widget(vis_para.block(block), vis_area);
+    }
+}
+
 fn format_size(bytes: u64) -> String {
     if bytes == 0 {
         return "0 B".to_string();
@@ -1420,13 +1466,32 @@ fn format_size(bytes: u64) -> String {
     format!("{:.1} {}", f_bytes, sizes[count])
 }
 
+fn compact_folder_size(bytes: u64) -> String {
+    let mut amount = bytes as f64;
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB", "TB", "PB", "EB"] {
+        if amount < 1024.0 {
+            break;
+        }
+        amount /= 1024.0;
+        unit = next;
+    }
+    let amount = format!("{amount:.1}");
+    format!("{}{unit}", amount.strip_suffix(".0").unwrap_or(&amount))
+}
+
 // Measure terminal cells so long Unicode titles cannot displace the duration.
 fn right_aligned_duration(title: &str, duration: &str, width: usize) -> String {
     let duration_width = duration.width();
     if width <= duration_width {
         return duration.chars().take(width).collect();
     }
-    let title_width = width - duration_width - 1;
+    let label = truncate_cells(title, width - duration_width - 1);
+    let padding = width.saturating_sub(label.width() + duration_width);
+    format!("{}{}{}", label, " ".repeat(padding), duration)
+}
+
+fn truncate_cells(title: &str, title_width: usize) -> String {
     let mut label = String::new();
     let truncated = title.width() > title_width;
     let limit = title_width.saturating_sub(usize::from(truncated));
@@ -1435,8 +1500,7 @@ fn right_aligned_duration(title: &str, duration: &str, width: usize) -> String {
         label.push(ch);
     }
     if truncated && title_width > 0 { label.push('…'); }
-    let padding = width.saturating_sub(label.width() + duration_width);
-    format!("{}{}{}", label, " ".repeat(padding), duration)
+    label
 }
 
 fn format_time(secs: u64) -> String {
@@ -1504,6 +1568,60 @@ fn centered_rect_fixed(percent_x: u16, height_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
+fn render_audio_conversion(f: &mut Frame, conversion: &crate::app::AudioConversion) {
+    let area = centered_rect_fixed(90, 12, f.size());
+    let theme = crate::theme::current();
+    let total = conversion.paths.len();
+    let mut lines = Vec::new();
+    if conversion.running() {
+        lines.push(Line::from(format!("Completed {} / {total}", conversion.completed)));
+        if !conversion.current.is_empty() {
+            lines.push(Line::from(format!("Converting {}", conversion.current)));
+        }
+    } else if conversion.finished {
+        let failed = conversion.errors.len();
+        let succeeded = conversion.succeeded;
+        lines.push(Line::from(format!("Converted {succeeded} / {total} files")));
+        if let Some(error) = conversion.errors.get(conversion.error_index) {
+            lines.push(Line::from(Span::styled(
+                format!("Issue {} / {failed}", conversion.error_index + 1),
+                Style::default().fg(theme.warning),
+            )));
+            lines.push(Line::from(error.as_str()));
+            if failed > 1 {
+                lines.push(Line::from("↑/↓ Browse issues"));
+            }
+        }
+        lines.push(Line::from("Enter / Esc Close"));
+    } else if conversion.confirm_replace {
+        lines.push(Line::from(format!("Replace the originals for {total} audio file(s)?")));
+        lines.push(Line::from("Each original is replaced after its conversion succeeds."));
+        lines.push(Line::from("Embedded artwork is omitted from converted files."));
+        lines.push(Line::from("Enter Replace   Esc Back"));
+    } else {
+        lines.push(Line::from(format!("{total} audio file(s)")));
+        for (index, (label, value)) in conversion.settings.rows().into_iter().enumerate() {
+            let active = index == conversion.field;
+            let style = if active { Style::default().fg(theme.accent) } else { Style::default() };
+            let text = if active {
+                format!("› {label:<17} ‹ {value} ›")
+            } else {
+                format!("  {label:<17}   {value}")
+            };
+            lines.push(Line::from(Span::styled(text, style)));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from("↑/↓ Select   ←/→ Change   Enter Continue   Esc Cancel"));
+    }
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(Block::default().title(" Convert audio ").borders(Borders::ALL))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn render_dest_browser_popup(f: &mut Frame, app: &App) {
     let db = match &app.dest_browser {
         Some(s) => s,
@@ -1511,10 +1629,12 @@ fn render_dest_browser_popup(f: &mut Frame, app: &App) {
     };
 
     let adding_folder = app.input_mode == InputMode::AddMusicFolder;
-    let title = match app.input_mode {
-        InputMode::AddMusicFolder => " Add Music Folder ",
-        InputMode::MovePath => " Move — Select Destination ",
-        _ => " Copy — Select Destination ",
+    let (title, operation_label) = if adding_folder {
+        (" Add Music Folder ", "Add this folder")
+    } else if db.is_move {
+        (" Move — Select Destination ", "Move here")
+    } else {
+        (" Copy — Select Destination ", "Copy here")
     };
     let area = centered_rect_fixed(90, 24, f.size());
     f.render_widget(Clear, area);
@@ -1606,36 +1726,23 @@ fn render_dest_browser_popup(f: &mut Frame, app: &App) {
             right_inner,
         );
     } else {
-        // dir_index 0 = "Copy here" virtual entry; 1..=N = actual subdirs
-        let copy_here_selected = db.dir_index == 0;
-        let op_label = match app.input_mode {
-            InputMode::AddMusicFolder => "Add this folder",
-            InputMode::MovePath => "Move here",
-            _ => "Copy here",
-        };
         let mut dir_items: Vec<Line> = Vec::new();
+        let actions = [operation_label, "New folder"];
+        for (index, label) in actions[..db.first_dir_index].iter().enumerate() {
+            let selected = index == db.dir_index;
+            let theme = crate::theme::current();
+            let (prefix, style) = if selected && right_focused {
+                (" ↵  ", Style::default().fg(theme.background).bg(theme.warning).add_modifier(Modifier::BOLD))
+            } else if selected {
+                (" ↵  ", Style::default().fg(theme.warning))
+            } else {
+                ("    ", Style::default().fg(theme.muted))
+            };
+            dir_items.push(Line::from(Span::styled(format!("{prefix}{label}"), style)));
+        }
 
-        // Virtual "Copy here" entry always at top
-        dir_items.push(if copy_here_selected && right_focused {
-            Line::from(Span::styled(
-                format!(" ↵  {}", op_label),
-                Style::default().fg(crate::theme::current().background).bg(crate::theme::current().warning).add_modifier(Modifier::BOLD),
-            ))
-        } else if copy_here_selected {
-            Line::from(Span::styled(
-                format!(" ↵  {}", op_label),
-                Style::default().fg(crate::theme::current().warning),
-            ))
-        } else {
-            Line::from(Span::styled(
-                format!("    {}", op_label),
-                Style::default().fg(crate::theme::current().muted),
-            ))
-        });
-
-        // Actual subdirectories (visual index = dir_index offset by 1)
         for (i, path) in db.dirs.iter().enumerate() {
-            let dir_idx = i + 1;
+            let dir_idx = i + db.first_dir_index;
             let name = path.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.to_string_lossy().into_owned());
@@ -1664,7 +1771,9 @@ fn render_dest_browser_popup(f: &mut Frame, app: &App) {
             )));
         }
 
-        let dir_scroll = db.dir_scroll;
+        let dir_scroll = db.dir_scroll.max(
+            (db.dir_index + 1).saturating_sub(right_inner.height as usize)
+        );
         f.render_widget(
             Paragraph::new(dir_items).scroll((dir_scroll as u16, 0)),
             right_inner,
@@ -1702,7 +1811,7 @@ fn render_dest_browser_popup(f: &mut Frame, app: &App) {
         Span::styled("h/Bsp", Style::default().fg(crate::theme::current().background).bg(crate::theme::current().muted)),
         Span::styled(":up  ", Style::default().fg(crate::theme::current().muted)),
         Span::styled("c", Style::default().fg(crate::theme::current().background).bg(crate::theme::current().muted)),
-        Span::styled(":copy here  ", Style::default().fg(crate::theme::current().muted)),
+        Span::styled(if db.is_move { ":move here  " } else { ":copy here  " }, Style::default().fg(crate::theme::current().muted)),
         Span::styled("Esc", Style::default().fg(crate::theme::current().background).bg(crate::theme::current().muted)),
         Span::styled(":cancel", Style::default().fg(crate::theme::current().muted)),
     ]);
@@ -1833,15 +1942,18 @@ fn render_confirm_popup(f: &mut Frame, title: &str, label: &str) {
 }
 
 fn render_library_removal_popup(f: &mut Frame, path: &std::path::Path) {
+    let filename = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
     let path = path.to_string_lossy();
-    let width = f.size().width.min(90);
-    let height = (path.width().div_ceil(width.saturating_sub(4).max(1) as usize) + 7)
+    let width = usize::from(f.size().width) * 9 / 10;
+    let height = (path.width().div_ceil(width.saturating_sub(4).max(1)) + 7)
         .min(f.size().height as usize) as u16;
-    let area = centered_rect_fixed(width, height, f.size());
+    let area = centered_rect_fixed(90, height, f.size());
     let theme = crate::theme::current();
+    let filename = truncate_cells(&filename, usize::from(area.width.saturating_sub(4)));
     f.render_widget(Clear, area);
     f.render_widget(
         Paragraph::new(vec![
+            Line::from(Span::styled(filename, Style::default().add_modifier(Modifier::BOLD))),
             Line::from("[h] Hide from Stash Library"),
             Line::from(Span::styled(LIBRARY_REMOVE_FILE_ACTION, Style::default().fg(theme.error))),
             Line::from("[Esc] Cancel"),
@@ -1942,6 +2054,16 @@ fn render_manage_folders_popup(f: &mut Frame, app: &App) {
     f.render_stateful_widget(List::new(items), inner, &mut state);
 }
 
+fn playlist_label(name: &str, count: Option<usize>, width: usize) -> String {
+    let Some(count) = count else { return truncate_cells(name, width) };
+    let suffix = format!(" ({count})");
+    if suffix.width() >= width {
+        return truncate_cells(suffix.trim_start(), width);
+    }
+    let name = truncate_cells(name, width - suffix.width());
+    format!("{name}{suffix}")
+}
+
 fn render_add_to_collection_popup(f: &mut Frame, app: &mut App) {
     let area = centered_rect(50, 40, f.size());
     f.render_widget(Clear, area);
@@ -1968,8 +2090,8 @@ fn render_add_to_collection_popup(f: &mut Frame, app: &mut App) {
         .split(inner);
 
     // Index 0 = "New playlist", 1..=N = existing collections (sorted)
-    let mut coll_names: Vec<String> = app.collections.collections.keys().cloned().collect();
-    coll_names.sort();
+    let mut playlists: Vec<_> = app.collections.collections.iter().collect();
+    playlists.sort_by_key(|(name, _)| *name);
 
     let mut lines: Vec<Line> = Vec::new();
 
@@ -1991,7 +2113,7 @@ fn render_add_to_collection_popup(f: &mut Frame, app: &mut App) {
     ]));
 
     // Existing collections at indices 1..=N
-    for (i, name) in coll_names.iter().enumerate() {
+    for (i, (name, tracks)) in playlists.iter().enumerate() {
         let idx = i + 1;
         let is_highlighted = idx == app.selected_add_collection_index;
         lines.push(Line::from(vec![
@@ -2000,7 +2122,7 @@ fn render_add_to_collection_popup(f: &mut Frame, app: &mut App) {
                 Style::default().fg(crate::theme::current().accent),
             ),
             Span::styled(
-                name.clone(),
+                playlist_label(name, Some(tracks.len()), usize::from(inner.width.saturating_sub(3))),
                 if is_highlighted {
                     Style::default().fg(crate::theme::current().background).bg(crate::theme::current().accent).add_modifier(Modifier::BOLD)
                 } else {
@@ -2055,28 +2177,65 @@ fn render_add_to_collection_popup(f: &mut Frame, app: &mut App) {
 }
 
 fn render_podcasts(f: &mut Frame, app: &mut App, area: Rect) {
-    use crate::podcasts::PodcastPane;
+    use crate::podcasts::{PodcastPane, Prompt};
     let theme = crate::theme::current();
     let p = &mut app.podcasts;
     let rows = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(if p.prompt.is_some() { 3 } else { 2 })]).split(area);
+        .constraints([Constraint::Min(3), Constraint::Length(if p.prompt == Some(Prompt::Url) { 3 } else { 2 })]).split(area);
     let columns = Layout::default().direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(30), Constraint::Percentage(45), Constraint::Percentage(25)]).split(rows[0]);
+    let discovery_height = (u32::from(columns[0].height) * 45 / 100).max(4) as u16;
     let left = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)]).split(columns[0]);
+        .constraints([Constraint::Length(discovery_height.min(columns[0].height)), Constraint::Min(0)])
+        .split(columns[0]);
     let border = |focused| Style::default().fg(if focused { theme.accent } else { theme.muted });
-    let show_window = centered_list_window(p.shows.len(), p.show_index, left[0].height.saturating_sub(2) as usize);
+    let searching = p.prompt == Some(Prompt::Search);
+    let discovery = Block::default().borders(Borders::ALL).title(" Search Results ")
+        .border_style(border(searching || p.focus == PodcastPane::Discover));
+    let discovery_inner = discovery.inner(left[0]);
+    f.render_widget(discovery, left[0]);
+    let discovery_rows = Layout::default().direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(0)]).split(discovery_inner);
+    let search_area = discovery_rows[0];
+    let search_text = if searching { &p.input } else { &p.results_query };
+    let prefix = " / ";
+    let query_width = usize::from(search_area.width).saturating_sub(prefix.width() + usize::from(searching));
+    let query = if searching {
+        // Keep the end of the input and the caret visible during append-only editing.
+        let mut start = search_text.len();
+        let mut width = 0;
+        for (index, ch) in search_text.char_indices().rev() {
+            width += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if width > query_width {
+                break;
+            }
+            start = index;
+        }
+        search_text[start..].to_owned()
+    } else {
+        truncate_cells(if search_text.is_empty() { "Search podcasts" } else { search_text }, query_width)
+    };
+    if search_area.width > 0 && search_area.height > 0 {
+        if searching && usize::from(search_area.width) > prefix.width() {
+            f.set_cursor(search_area.x + (prefix.width() + query.width()) as u16, search_area.y);
+        }
+        f.render_widget(Paragraph::new(Line::from(vec![
+            Span::styled(prefix, Style::default().fg(theme.accent)),
+            Span::styled(query, Style::default().fg(if searching || !search_text.is_empty() { theme.foreground } else { theme.muted })),
+        ])), search_area);
+    }
+
+    let show_window = centered_list_window(p.shows.len(), p.show_index, discovery_rows[1].height as usize);
     let subscription_window = centered_list_window(p.subscriptions.len(), p.subscription_index, left[1].height.saturating_sub(2) as usize);
     let episode_window = centered_list_window(p.feed.as_ref().map_or(0, |feed| feed.episodes.len()), p.episode_index,
         columns[1].height.saturating_sub(2) as usize);
     let shows: Vec<ListItem> = p.shows.iter().skip(show_window.start).take(show_window.len()).map(|show| {
         ListItem::new(format!("{} {}", if p.subscribed(show) { "★" } else { " " }, show.title))
     }).collect();
-    let shows_title = " Podcast Search Results [/] ";
     p.show_list_state.select((!p.shows.is_empty()).then_some(p.show_index));
-    render_list_window(f, List::new(shows).block(Block::default().borders(Borders::ALL)
-        .title(shows_title).border_style(border(p.focus == PodcastPane::Discover)))
-        .highlight_style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)).highlight_symbol("› "), left[0], &mut p.show_list_state, &show_window);
+    render_list_window(f, List::new(shows)
+        .highlight_style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)).highlight_symbol("› "),
+        discovery_rows[1], &mut p.show_list_state, &show_window);
     let subscriptions: Vec<ListItem> = p.subscriptions.iter().skip(subscription_window.start).take(subscription_window.len()).map(|show| ListItem::new(format!("★ {}", show.title))).collect();
     p.subscription_list_state.select((!p.subscriptions.is_empty()).then_some(p.subscription_index));
     let subscriptions_title = format!(" Subscriptions [{}] ", p.subscriptions.len());
@@ -2122,9 +2281,11 @@ Search with / or add a feed with a.").wrap(ratatui::widgets::Wrap { trim: true }
     }
     f.render_widget(Paragraph::new(details).wrap(ratatui::widgets::Wrap { trim: true })
         .block(Block::default().borders(Borders::ALL).title(" Podcast Details ").border_style(border(false))), columns[2]);
-    let status = if let Some(prompt) = p.prompt {
-        format!("{}: {}▏  [Enter submits · Esc cancels]", if prompt == crate::podcasts::Prompt::Search { "Search podcasts" } else { "Podcast RSS feed URL" }, p.input)
-    } else { format!("{}  |  / Search · a Add URL · f Subscribe · F Subscriptions · R Refresh · o Sort episodes · s Stop", p.progress_text()) };
+    let status = match p.prompt {
+        Some(Prompt::Url) => format!("Podcast RSS feed URL: {}▏  [Enter submits · Esc cancels]", p.input),
+        Some(Prompt::Search) => "Enter searches · Esc cancels".to_owned(),
+        None => format!("{}  |  / Search · a Add URL · f Subscribe · F Subscriptions · R Refresh · o Sort episodes · s Stop", p.progress_text()),
+    };
     f.render_widget(Paragraph::new(status).style(Style::default().fg(if p.busy { theme.warning } else { theme.accent_alt }))
         .wrap(ratatui::widgets::Wrap { trim: false }), rows[1]);
 }
@@ -2333,12 +2494,14 @@ fn render_help_popup(f: &mut Frame, scroll: u16) {
         Line::from(h("── Browser — File Operations ──────────────────────────────")),
         Line::from(vec![k("  Space             "), d("Toggle selection on file or folder")]),
         Line::from(vec![k("  Shift+↑ / ↓       "), d("Range-select multiple items")]),
+        Line::from(vec![k("  Shift+Space       "), d("Select files in the highlighted folder or file’s folder")]),
         Line::from(vec![k("  *                 "), d("Select all / deselect all")]),
         Line::from(vec![k("  q                 "), d("Add selection / highlighted item to queue")]),
         Line::from(vec![k("  a                 "), d("Add selection to a playlist")]),
         Line::from(vec![k("  m                 "), d("Add highlighted folder to music library")]),
         Line::from(vec![k("  v                 "), d("Copy selection (opens destination browser)")]),
         Line::from(vec![k("  y                 "), d("Move selection (opens destination browser)")]),
+        Line::from(vec![k("  x                 "), d("Convert selected or highlighted audio")]),
         Line::from(vec![k("  Y                 "), d("Copy path(s) to system clipboard")]),
         Line::from(vec![k("  d                 "), d("Delete selection (asks confirmation)")]),
         Line::from(vec![k("  F2                "), d("Rename highlighted file or folder")]),
@@ -2388,6 +2551,7 @@ fn render_help_popup(f: &mut Frame, scroll: u16) {
         Line::from(vec![k("  K / J  Ctrl+↑/↓   "), d("Move item up / down")]),
         Line::from(vec![k("  C                 "), d("Clear entire queue")]),
         Line::from(vec![k("  v                 "), d("Cycle visualizer: Spectrum → Mirror → Waveform → Levels")]),
+        Line::from(vec![k("  V / Esc           "), d("Toggle full-window visualizer / return to Player")]),
         Line::from(vec![k("  [ / ]             "), d("Visualizer decay slower / faster")]),
         Line::from(vec![k("  PgUp / PgDn       "), d("Jump 10 songs / browser rows")]),
         Line::from(vec![k("  Home / End        "), d("First / last song in queue")]),
@@ -3133,22 +3297,15 @@ fn render_library_playlists(f: &mut Frame, app: &App, area: Rect) {
         let is_sel = i == app.library.playlist_index;
         let smart = LibraryState::smart_playlist_name(i, &app.collections);
 
-        let label = if i == 0 {
-            format!(" {} ({})", name, total_tracks)
+        let count = if i == 0 {
+            Some(total_tracks)
         } else if let Some(smart) = smart {
-            if smart == "Stats" {
-                format!(" ~ {}", name)
-            } else if is_sel {
-                let count = app.library.visible_tracks(&app.collections, "", &app.stats).len();
-                format!(" ~ {} ({})", name, count)
-            } else {
-                format!(" ~ {}", name)
-            }
-        } else if let Some(paths) = app.collections.collections.get(name.as_str()) {
-            format!(" {} ({})", name, paths.len())
+            app.library.smart_playlist_count(smart, &app.stats)
         } else {
-            format!(" {} (0)", name)
+            Some(app.collections.collections.get(name).map_or(0, Vec::len))
         };
+        let prefix = if smart.is_some() { " ~ " } else { " " };
+        let label = playlist_label(name, count, usize::from(area.width.saturating_sub(2)).saturating_sub(prefix.len()));
 
         let style = if is_sel && focused {
             Style::default().fg(crate::theme::current().background).bg(crate::theme::current().accent).add_modifier(Modifier::BOLD)
@@ -3159,7 +3316,7 @@ fn render_library_playlists(f: &mut Frame, app: &App, area: Rect) {
         } else {
             Style::default().fg(crate::theme::current().foreground)
         };
-        ListItem::new(Line::from(Span::styled(label, style)))
+        ListItem::new(Line::from(Span::styled(format!("{prefix}{label}"), style)))
     }).collect();
 
     let title = if filter_query.is_empty() {
@@ -3287,18 +3444,7 @@ fn render_library_tracks(f: &mut Frame, app: &mut App, area: Rect) {
         DUPLICATED_PLAYLIST => "File",
         _ => "Album",
     };
-    let (artist_w, title_w, third_w) = library_track_column_widths(col_w);
-    let header_text = format!(
-        "  {:3} {:<aw$}{:<tw$}{:<bw$} {:>7}",
-        "#",
-        truncate_str("Artist", artist_w),
-        truncate_str("Title", title_w),
-        truncate_str(third_col_label, third_w),
-        "Time",
-        aw = artist_w,
-        tw = title_w,
-        bw = third_w,
-    );
+    let header_text = library_track_row("  ", "#", ["Artist", "Title", third_col_label], "Time", col_w);
     let header = Paragraph::new(Line::from(Span::styled(
         header_text,
         Style::default().fg(crate::theme::current().muted).add_modifier(Modifier::BOLD),
@@ -3335,18 +3481,7 @@ fn render_library_tracks(f: &mut Frame, app: &mut App, area: Rect) {
 
         // Layout: [●/♪/space][#][artist][title][album/count][dur]
         let icon = if is_marked { "● " } else if is_playing { "♪ " } else { "  " };
-        let track_col = format!("{:3} ", track_num);
-        let dur_col = format!("{:>7}", dur);
-        let artist_str = truncate_str(artist, artist_w);
-        let title_str = truncate_str(title, title_w);
-        let album_str = truncate_str(&third_col, third_w);
-
-        let text = format!("{}{}{:<aw$}{:<tw$}{:<bw$} {}",
-            icon, track_col,
-            artist_str, title_str, album_str,
-            dur_col,
-            aw = artist_w, tw = title_w, bw = third_w
-        );
+        let text = library_track_row(icon, &track_num, [artist, title, &third_col], &dur, col_w);
 
         let style = if is_marked && is_sel && focused {
             Style::default().fg(crate::theme::current().background).bg(crate::theme::current().warning).add_modifier(Modifier::BOLD)
@@ -3371,12 +3506,20 @@ fn render_library_tracks(f: &mut Frame, app: &mut App, area: Rect) {
     render_list_window(f, list, list_area, &mut app.library_track_list_state, &track_window);
 }
 
-fn library_track_column_widths(total_width: usize) -> (usize, usize, usize) {
-    let left = total_width.saturating_sub(2 + 4 + 7 + 2);
-    let artist_w = left / 4;
-    let title_w = left / 2;
-    let third_w = left.saturating_sub(artist_w + title_w);
-    (artist_w, title_w, third_w)
+fn library_track_row(icon: &str, number: &str, columns: [&str; 3], time: &str, width: usize) -> String {
+    let metadata_width = width.saturating_sub(time.width().max(7) + 2);
+    let prefix = format!("{icon}{:<4}", truncate_cells(number, 3));
+    let mut metadata = truncate_cells(&prefix, metadata_width);
+    let remaining = metadata_width.saturating_sub(prefix.width());
+    let artist_width = remaining / 4;
+    let title_width = remaining / 2;
+    let third_width = remaining - artist_width - title_width;
+    for (text, budget) in columns.into_iter().zip([artist_width, title_width, third_width]) {
+        let text = truncate_cells(text, budget);
+        metadata.push_str(&text);
+        metadata.extend(std::iter::repeat_n(' ', budget.saturating_sub(text.width())));
+    }
+    right_aligned_duration(&metadata, time, width)
 }
 
 fn render_stats_panel(f: &mut Frame, app: &App, area: Rect) {
@@ -3650,18 +3793,6 @@ fn render_tag_editor_popup(f: &mut Frame, app: &App) {
         let cursor_x = (inner.x + prefix_width + value_before.width() as u16)
             .min(inner.x + inner.width.saturating_sub(2));
         f.set_cursor(cursor_x, field_line_y);
-    }
-}
-
-fn truncate_str(s: &str, max: usize) -> String {
-    if max == 0 { return String::new(); }
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max {
-        format!("{:<width$}", s, width = max)
-    } else {
-        let mut result: String = chars[..max.saturating_sub(1)].iter().collect();
-        result.push('…');
-        result
     }
 }
 
@@ -4155,6 +4286,46 @@ mod balanced_spectrum_tests {
 #[cfg(test)]
 mod viewport_tests {
     use super::*;
+    #[test]
+    fn library_track_time_stays_visible_with_wide_text_and_large_track_numbers() {
+        let columns = ["岩崎琢", "“Libera me” from hell", "22 - ''Libera me'' from hell.mp3"];
+        for width in [8, 14, 37, 90, 196] {
+            for duration in ["04:42", "123:04:42"] {
+                if width < duration.len() {
+                    continue;
+                }
+                let row = library_track_row("♪ ", "12345", columns, duration, width);
+                assert_eq!(row.width(), width);
+                assert!(row.ends_with(duration), "{row}");
+            }
+        }
+        let row = library_track_row("♪ ", "22", columns, "04:42", 196);
+        for text in columns {
+            assert!(row.contains(text), "{row}");
+        }
+    }
+
+    #[test]
+    fn playlist_labels_keep_the_count_visible_in_narrow_panes() {
+        let label = playlist_label("長いプレイリスト", Some(123), 12);
+        assert!(label.width() <= 12);
+        assert!(label.ends_with("… (123)"));
+    }
+
+    #[test]
+    fn folder_sizes_use_compact_units() {
+        for (bytes, expected) in [
+            (0, "0B"),
+            (900, "900B"),
+            (1024, "1KB"),
+            (1536, "1.5KB"),
+            (12 * 1024 * 1024, "12MB"),
+            (2 * 1024 * 1024 * 1024, "2GB"),
+        ] {
+            assert_eq!(compact_folder_size(bytes), expected);
+        }
+    }
+
     #[test]
     fn virtual_rows_preserve_full_list_output_and_absolute_selection() {
         use ratatui::{backend::TestBackend, Terminal, widgets::ListState};
