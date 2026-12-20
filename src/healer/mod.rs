@@ -101,6 +101,7 @@ pub struct HealthReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealerScreen {
     Menu,
+    SyncProfiles,
     Scanning,
     Report,
     FileList,

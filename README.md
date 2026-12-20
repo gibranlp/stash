@@ -35,6 +35,8 @@ irm https://raw.githubusercontent.com/gibranlp/stash/main/install.ps1 | iex
 
 ### Build from source
 
+On Linux, install the GLib development package for native MTP uploads (`libglib2.0-dev` on Debian and Ubuntu).
+
 ```bash
 cargo install --path .
 ```
@@ -65,6 +67,52 @@ Set `"auto_update": false` in Stash's `config.json` to stop the popup; the foote
 Linux updates install to `/usr/bin/stash` and remove an older copy in `~/.local/bin`. When administrator rights are required, the updater asks for your password with `sudo` (or `doas`) to install the new version.
 
 On Linux, Stash mounts USB sticks and external drives through udisks2 (`udisksctl`) when they are plugged in, or when Stash starts. Set `"auto_mount": false` in `config.json` to turn this off.
+
+For Android phones on Linux, unlock the phone and select **File transfer** in its USB settings. In Stash’s copy or move picker, select the phone under **Drives / MTP** and press **Enter** to mount and browse it. You can also press **Shift+M** in the file browser to open MTP storage. This uses `gio` and the GVfs MTP and FUSE components.
+
+### Sync a folder or music library
+
+Press **Shift+S** in Browser to sync the highlighted folder or the current
+folder, or in Library to sync the whole music library. Use **Drives / MTP**
+in the destination picker to select a phone and open its target folder.
+Choose **Preview sync here**, then press **Enter** to transfer the listed files.
+Press **?** to see the shortcuts for your current screen.
+
+Open **6 Healer**, then press **y** for **Sync Profiles**. Add a profile
+with **n**, edit it with **e**, delete it with **d**, or press **Enter** to
+preview a transfer. Browse to a source folder, or press **Shift+L** in the
+source picker to sync the whole library. Press **a** to toggle sync on connect for a phone with
+a stable MTP address. While Stash is open, the profile runs once per detected
+connection and shows a transfer popup. Press **H** to hide the popup, **F8**
+to reopen it, or **C** to cancel. The phone must allow USB file transfer.
+Saved profiles remember files they have verified, so later runs can skip their
+contents when the source and destination metadata still match. For a phone you already copied
+from this library, press **T** during checking to match previously unchecked
+files by name and size instead of reading their contents. Use this only when
+you know the copies are identical. Stash still checks known files for changes.
+
+Saved profiles are also available from the command line.
+
+```sh
+stash sync save backup --folder ~/Music --to /media/backup/Music
+stash sync run backup
+stash sync run backup --apply
+```
+
+On Linux, unlock the phone and enable USB **File transfer**. Use
+`stash sync phones` to list the available MTP URIs. Pass the selected URI and
+an existing phone folder to `--to`, relative to the phone's storage root.
+
+```sh
+stash sync save phone --library --phone 'mtp://YOUR_PHONE/' --to 'Internal shared storage/Music'
+stash sync run phone
+stash sync run phone --apply
+```
+
+Library mode copies audio files from the configured library roots, keeping each
+root under its own folder name on the destination. Folder mode copies the
+contents of one source folder. Both modes preserve the directory layout,
+compare existing files, and leave extra destination files in place.
 
 ### Discord / Vesktop activity
 

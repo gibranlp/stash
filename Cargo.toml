@@ -1,6 +1,6 @@
 [package]
 name = "stash"
-version = "1.0.5"
+version = "1.0.7"
 edition = "2024"
 authors = ["gibranlp"]
 homepage = "https://gibranlp.dev"
@@ -42,3 +42,6 @@ core-foundation = "0.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gio = "0.21"

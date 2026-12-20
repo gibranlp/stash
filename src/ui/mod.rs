@@ -168,7 +168,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
     let show_player_and_vis = app.shows_player();
     let show_header = app.screen == AppScreen::Browser;
     let update_state = app.update.lock().unwrap().clone();
-    let show_update_status = !matches!(update_state, crate::updater::UpdateProgress::Idle);
+    let show_update_status = app.notification.is_some() || !matches!(update_state, crate::updater::UpdateProgress::Idle);
 
     // El layout cambia dependiendo de si estamos en la pantalla del queue o no
     let constraints = if show_player_and_vis {
@@ -294,8 +294,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
             };
 
             // Si hay unidades externas conectadas, les damos un panel abajo del árbol
-            let drives = &app.external_drives;
-            let (tree_area, devices_panel_area) = if !drives.is_empty() {
+            let (tree_area, devices_panel_area) = if !app.external_drives.is_empty() || !app.mtp_phones.is_empty() {
                 // Fixed 2 content rows; columns expand horizontally to fit many drives
                 let panel_height = 4u16;
                 let v = Layout::default()
@@ -462,30 +461,18 @@ pub fn render(f: &mut Frame, app: &mut App) {
             render_list_window(f, files_list, tree_area, &mut app.files_list_state, &file_window);
 
             if let Some(panel_area) = devices_panel_area {
-                let drives = &app.external_drives;
                 let inner_w = panel_area.width.saturating_sub(2) as usize;
-
-                let max_name = drives.iter()
-                    .map(|p| p.file_name().map(|n| n.to_string_lossy().chars().count()).unwrap_or(4))
-                    .max().unwrap_or(6);
-                // col_w: 3 chars for " `` " prefix + name + 1 trailing space
-                let col_w = (max_name + 4).clamp(8, 32);
+                let names = app.mtp_phones.iter().map(|phone| phone.name.as_str().into())
+                    .chain(app.external_drives.iter().map(|path| {
+                        path.file_name().map_or_else(|| path.to_string_lossy(), |name| name.to_string_lossy())
+                    }))
+                    .collect::<Vec<_>>();
+                let max_name = names.iter().map(|name| name.width()).max().unwrap_or(6);
+                let col_w = (max_name + 4).clamp(8, 32).min(inner_w.max(4));
                 let num_cols = (inner_w / col_w).max(1);
-
-                let drive_names: Vec<String> = drives.iter().map(|p| {
-                    let raw: String = p.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| p.to_string_lossy().into_owned());
-                    let max_chars = col_w.saturating_sub(4);
-                    let chars: Vec<char> = raw.chars().collect();
-                    if chars.len() > max_chars {
-                        let mut s: String = chars[..max_chars.saturating_sub(1)].iter().collect();
-                        s.push('…');
-                        s
-                    } else {
-                        raw
-                    }
-                }).collect();
+                let drive_names = names.iter()
+                    .map(|name| truncate_cells(name, col_w - 4))
+                    .collect::<Vec<_>>();
 
                 let lines: Vec<Line> = drive_names.chunks(num_cols).map(|row| {
                     let mut spans: Vec<Span> = Vec::new();
@@ -502,7 +489,10 @@ pub fn render(f: &mut Frame, app: &mut App) {
                         .borders(Borders::ALL)
                         .border_type(BorderType::Plain)
                         .border_style(Style::default().fg(crate::theme::current().muted))
-                        .title(Span::styled(" Drives [E] ", Style::default().fg(crate::theme::current().warning).add_modifier(Modifier::BOLD))),
+                        .title(Span::styled(
+                            if app.mtp_phones.is_empty() { " Drives [E] " } else { " Drives [E] · Phones [M] " },
+                            Style::default().fg(crate::theme::current().warning).add_modifier(Modifier::BOLD),
+                        )),
                 );
                 f.render_widget(drives_para, panel_area);
             }
@@ -1067,7 +1057,21 @@ pub fn render(f: &mut Frame, app: &mut App) {
             _ => Vec::new(),
         }
     };
-    f.render_widget(Paragraph::new(vec![Line::from(tabs), Line::from(actions)]), chunks[3]);
+    let action_line = if app.sync_hidden {
+        use crate::app::SyncDialog;
+        let status = match &app.sync_dialog {
+            Some(SyncDialog::Planning(_)) => "Comparing files…",
+            Some(SyncDialog::Transferring(_, progress)) => progress.as_str(),
+            Some(SyncDialog::Preview(_)) => "Preview ready",
+            _ => "",
+        };
+        let comparison = sync_comparison(app);
+        let status = comparison.as_deref().unwrap_or(status);
+        Line::from(format!(" F8 Details  ·  {} {}  ·  {status}", sync_heading(app), app.sync_description))
+    } else {
+        Line::from(actions)
+    };
+    f.render_widget(Paragraph::new(vec![Line::from(tabs), action_line]), chunks[3]);
 
     if !show_player_and_vis || show_update_status {
         let sep_line = match update_state {
@@ -1117,7 +1121,18 @@ pub fn render(f: &mut Frame, app: &mut App) {
     }
 
     // Los overlays/diálogos van siempre al último para que queden encima de todo
-    if app.input_mode == InputMode::ConvertAudio {
+    if app.input_mode == InputMode::Sync {
+        render_sync_popup(f, app);
+    } else if app.input_mode == InputMode::SyncProfileName {
+        let prompt = if !app.sync_profile_message.is_empty() {
+            &app.sync_profile_message
+        } else {
+            "Profile name:"
+        };
+        render_input_popup(f, " Sync Profile ", prompt, &app.input_value, app.input_cursor);
+    } else if app.input_mode == InputMode::SyncProfileDelete {
+        render_confirm_popup(f, " Delete Sync Profile ", "Enter Delete profile   Esc Cancel");
+    } else if app.input_mode == InputMode::ConvertAudio {
         render_audio_conversion(f, &app.audio_conversion);
     } else if app.input_mode == InputMode::Equalizer {
         render_equalizer_popup(f, app);
@@ -1126,7 +1141,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         render_input_popup(f, " Save EQ preset ", label, &app.input_value, app.input_cursor);
     } else if app.input_mode == InputMode::CreateCollection {
         render_input_popup(f, " Create Collection ", "Enter collection name:", &app.input_value, app.input_cursor);
-    } else if matches!(app.input_mode, InputMode::CopyPath | InputMode::MovePath | InputMode::AddMusicFolder) {
+    } else if matches!(app.input_mode, InputMode::CopyPath | InputMode::MovePath | InputMode::AddMusicFolder | InputMode::SyncProfileSource) {
         if app.dest_browser.is_some() {
             render_dest_browser_popup(f, app);
         }
@@ -1164,7 +1179,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
     } else if app.input_mode == InputMode::TagEdit || (app.screen == AppScreen::Library && app.library.tag_editor.is_some()) {
         render_tag_editor_popup(f, app);
     } else if app.show_help {
-        render_help_popup(f, app.help_scroll);
+        render_help_popup(f, app.screen, app.help_scroll);
     } else if app.input_mode == InputMode::Search {
         // La barra de búsqueda es un overlay flotante en la parte de abajo del pane principal
         let search_y = if show_player_and_vis {
@@ -1622,15 +1637,111 @@ fn render_audio_conversion(f: &mut Frame, conversion: &crate::app::AudioConversi
     );
 }
 
+fn sync_heading(app: &App) -> &'static str {
+    use crate::app::SyncDialog;
+    match &app.sync_dialog {
+        Some(SyncDialog::Planning(_)) => "Preparing to sync",
+        Some(SyncDialog::Preview(_)) => "Preview sync of",
+        Some(SyncDialog::Transferring(..)) => "Syncing",
+        _ => "Sync result for",
+    }
+}
+
+fn sync_comparison(app: &App) -> Option<String> {
+    if app.sync_cancel.stopped() {
+        return Some("Cancelling…".into());
+    }
+    app.sync_cancel.preparation()
+}
+
+fn render_sync_popup(f: &mut Frame, app: &App) {
+    use crate::app::SyncDialog;
+
+    let Some(dialog) = &app.sync_dialog else { return; };
+    let theme = crate::theme::current();
+    let area = centered_rect_fixed(78, 18, f.size());
+    let block = Block::default()
+        .title(format!(" {} {} ", sync_heading(app), app.sync_description))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.accent));
+    let inner = block.inner(area);
+    let inner = Rect::new(inner.x.saturating_add(1), inner.y, inner.width.saturating_sub(2), inner.height);
+    let rows = Layout::default().direction(Direction::Vertical)
+        .constraints([Constraint::Min(2), Constraint::Length(1), Constraint::Length(3)])
+        .split(inner);
+    let comparison = sync_comparison(app);
+    let mut running = false;
+    let (heading, details, controls) = match dialog {
+        SyncDialog::Planning(_) => {
+            running = true;
+            ("Checking files".into(), vec![Line::from(comparison.as_deref().unwrap_or("Reading source folders…"))],
+                vec![("H", "Hide"), ("C / Esc", "Cancel")])
+        }
+        SyncDialog::Preview(plan) => {
+            let details = plan.changes().skip(app.sync_scroll)
+                .take(usize::from(rows[0].height.saturating_sub(2))).map(Line::from).collect();
+            (format!("{} files to transfer", plan.len()), details,
+                vec![("↑ / ↓", "Scroll"), ("Enter", "Transfer"), ("Esc", "Cancel")])
+        }
+        SyncDialog::Transferring(_, message) => {
+            running = true;
+            let heading = if comparison.is_some() || message.starts_with("Preparing") {
+                "Checking files"
+            } else {
+                "Transfer progress"
+            };
+            (heading.into(), vec![Line::from(comparison.as_deref().unwrap_or(message.as_str()))],
+                vec![("H", "Hide"), ("C / Esc", "Cancel")])
+        }
+        SyncDialog::Result(message) => ("Result".into(), vec![Line::from(message.as_str())],
+            vec![("Enter / Esc", "Close")]),
+    };
+
+    let mut body = vec![
+        Line::from(Span::styled(heading, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))),
+        Line::from(""),
+    ];
+    body.extend(details);
+    let mut hints = Vec::new();
+    for (key, label) in controls {
+        hints.push(Span::styled(format!(" {key} "), Style::default().fg(theme.background).bg(theme.accent)));
+        hints.push(Span::raw(format!(" {label}  ")));
+    }
+    let mut footer = vec![Line::from(hints)];
+    if running && app.sync_description.ends_with("to phone") {
+        footer.push(if app.sync_cancel.trusts_existing() {
+            Line::from(Span::styled("Quick match on for unchecked phone files", Style::default().fg(theme.warning)))
+        } else {
+            Line::from(Span::styled("T  Quick match by name and size if the phone already has the same files",
+                Style::default().fg(theme.muted)))
+        });
+    }
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), rows[0]);
+    f.render_widget(Paragraph::new("─".repeat(usize::from(rows[1].width)))
+        .style(Style::default().fg(theme.muted)), rows[1]);
+    f.render_widget(Paragraph::new(footer).wrap(Wrap { trim: true }), rows[2]);
+}
+
 fn render_dest_browser_popup(f: &mut Frame, app: &App) {
     let db = match &app.dest_browser {
         Some(s) => s,
         None => return,
     };
 
-    let adding_folder = app.input_mode == InputMode::AddMusicFolder;
-    let (title, operation_label) = if adding_folder {
+    let sync_source = app.input_mode == InputMode::SyncProfileSource;
+    let adding_folder = sync_source || app.input_mode == InputMode::AddMusicFolder;
+    let (title, operation_label) = if sync_source {
+        (" Sync Profile — Select Source ", "Use this folder")
+    } else if adding_folder {
         (" Add Music Folder ", "Add this folder")
+    } else if app.input_mode == InputMode::CopyPath && app.healer.screen == HealerScreen::SyncProfiles
+        && app.screen == AppScreen::Healer && app.sync_source.is_some() {
+        (" Sync Profile — Select Destination ", "Save this destination")
+    } else if app.sync_source.is_some() {
+        (" Sync — Select Destination ", "Preview sync here")
     } else if db.is_move {
         (" Move — Select Destination ", "Move here")
     } else {
@@ -1677,7 +1788,12 @@ fn render_dest_browser_popup(f: &mut Frame, app: &App) {
     let left_inner = left_block.inner(hchunks[0]);
     f.render_widget(left_block, hchunks[0]);
 
-    let quick_items: Vec<Line> = db.quick_paths.iter().enumerate().map(|(i, (label, _path))| {
+    let quick_items: Vec<Line> = db.quick_paths.iter().enumerate().map(|(i, (label, target))| {
+        let label = if matches!(target, crate::app::QuickTarget::Phone(_)) {
+            format!("{label} (mount)")
+        } else {
+            label.clone()
+        };
         if i == db.quick_index && left_focused {
             Line::from(Span::styled(
                 format!(" > {}", label),
@@ -1717,7 +1833,12 @@ fn render_dest_browser_popup(f: &mut Frame, app: &App) {
     let right_inner = right_block.inner(hchunks[1]);
     f.render_widget(right_block, hchunks[1]);
 
-    if db.loading {
+    if let Some(status) = &db.phone_status {
+        f.render_widget(
+            Paragraph::new(status.as_str()).wrap(Wrap { trim: true }),
+            right_inner,
+        );
+    } else if db.loading {
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 " Loading...",
@@ -1781,7 +1902,9 @@ fn render_dest_browser_popup(f: &mut Frame, app: &App) {
     }
 
     if adding_folder {
-        let keys = if right_focused {
+        let keys = if sync_source {
+            " Enter Use folder   → Open   ← Parent   Tab Places   Shift+L Whole library   Esc Cancel"
+        } else if right_focused {
             " ↑/↓ Select   Enter Add   → Open   ← Parent   Tab Places   Esc Cancel"
         } else {
             " ↑/↓ Select   Enter Open place   Tab Folders   Esc Cancel"
@@ -1811,7 +1934,7 @@ fn render_dest_browser_popup(f: &mut Frame, app: &App) {
         Span::styled("h/Bsp", Style::default().fg(crate::theme::current().background).bg(crate::theme::current().muted)),
         Span::styled(":up  ", Style::default().fg(crate::theme::current().muted)),
         Span::styled("c", Style::default().fg(crate::theme::current().background).bg(crate::theme::current().muted)),
-        Span::styled(if db.is_move { ":move here  " } else { ":copy here  " }, Style::default().fg(crate::theme::current().muted)),
+        Span::styled(format!(":{operation_label}  "), Style::default().fg(crate::theme::current().muted)),
         Span::styled("Esc", Style::default().fg(crate::theme::current().background).bg(crate::theme::current().muted)),
         Span::styled(":cancel", Style::default().fg(crate::theme::current().muted)),
     ]);
@@ -2470,135 +2593,134 @@ fn render_radio(f: &mut Frame, app: &mut App, area: Rect) -> Rect {
     left[1]
 }
 
-fn render_help_popup(f: &mut Frame, scroll: u16) {
-    let area = centered_rect_fixed(70, (f.size().height).saturating_sub(4).min(52), f.size());
-    f.render_widget(Clear, area);
-
+fn help_lines(screen: AppScreen) -> Vec<Line<'static>> {
     let h = |s: &'static str| Span::styled(s, Style::default().fg(crate::theme::current().accent).add_modifier(Modifier::BOLD));
     let k = |s: &'static str| Span::styled(s, Style::default().fg(crate::theme::current().warning));
     let d = |s: &'static str| Span::raw(s);
 
-    let help_text = vec![
-        Line::from(h("── Screens ────────────────────────────────────────────────")),
-        Line::from(vec![k("  1 / 2 / 3 / 4 / 5 / 6 "), d("Browser / Player / Radio / Podcasts / Library / Healer")]),
-        Line::from(vec![k("  Q                "), d("Toggle Queue overlay from any screen")]),
-        Line::from(""),
-        Line::from(h("── Browser — Navigation ───────────────────────────────────")),
-        Line::from(vec![k("  j / k  ↑ / ↓     "), d("Move cursor")]),
-        Line::from(vec![k("  PgUp / PgDn       "), d("Jump 10 rows")]),
-        Line::from(vec![k("  Home / End        "), d("First / last item")]),
-        Line::from(vec![k("  l / →             "), d("Expand folder")]),
-        Line::from(vec![k("  ← / Backspace     "), d("Collapse folder / go to parent")]),
-        Line::from(vec![k("  Tab / Shift+Tab   "), d("Cycle focus: Files → Preview")]),
-        Line::from(""),
-        Line::from(h("── Browser — File Operations ──────────────────────────────")),
-        Line::from(vec![k("  Space             "), d("Toggle selection on file or folder")]),
-        Line::from(vec![k("  Shift+↑ / ↓       "), d("Range-select multiple items")]),
-        Line::from(vec![k("  Shift+Space       "), d("Select files in the highlighted folder or file’s folder")]),
-        Line::from(vec![k("  *                 "), d("Select all / deselect all")]),
-        Line::from(vec![k("  q                 "), d("Add selection / highlighted item to queue")]),
-        Line::from(vec![k("  a                 "), d("Add selection to a playlist")]),
-        Line::from(vec![k("  m                 "), d("Add highlighted folder to music library")]),
-        Line::from(vec![k("  v                 "), d("Copy selection (opens destination browser)")]),
-        Line::from(vec![k("  y                 "), d("Move selection (opens destination browser)")]),
-        Line::from(vec![k("  x                 "), d("Convert selected or highlighted audio")]),
-        Line::from(vec![k("  Y                 "), d("Copy path(s) to system clipboard")]),
-        Line::from(vec![k("  d                 "), d("Delete selection (asks confirmation)")]),
-        Line::from(vec![k("  F2                "), d("Rename highlighted file or folder")]),
-        Line::from(vec![k("  n                 "), d("Create new folder")]),
-        Line::from(vec![k("  h                 "), d("Toggle hidden files")]),
-        Line::from(vec![k("  M                 "), d("Jump to MTP device mounts (Android / USB)")]),
-        Line::from(vec![k("  E                 "), d("Jump to external drives")]),
-        Line::from(vec![k("  /                 "), d("Search files")]),
-        Line::from(""),
-        Line::from(h("── Library (5) ────────────────────────────────────────────────")),
-        Line::from(vec![k("  Tab / Shift+Tab   "), d("Switch Playlists ↔ Tracks panel")]),
-        Line::from(vec![k("  j / k  ↑ / ↓     "), d("Navigate")]),
-        Line::from(vec![k("  PgUp / PgDn       "), d("Jump 10 rows")]),
-        Line::from(vec![k("  Enter             "), d("Play folder recursively / tracks from cursor")]),
-        Line::from(vec![k("  Space             "), d("Append track to queue")]),
-        Line::from(vec![k("  e                 "), d("Open tag editor for selected track")]),
-        Line::from(vec![k("  o                 "), d("Cycle sort: Default → Title → Artist → Album → Year → Duration")]),
-        Line::from(vec![k("  a                 "), d("Add track to a playlist")]),
-        Line::from(vec![k("  N                 "), d("New playlist (Playlists panel)")]),
-        Line::from(vec![k("  D                 "), d("Delete playlist (with confirmation)")]),
-        Line::from(vec![k("  x                 "), d("Remove track from current playlist")]),
-        Line::from(vec![k("  d / Delete        "), d("Hide a Library track or remove its file")]),
-        Line::from(vec![k("  R                 "), d("Re-scan music folders")]),
-        Line::from(vec![k("  A                 "), d("Choose a folder to add to the Library")]),
-        Line::from(vec![k("  F                 "), d("Manage music folders")]),
-        Line::from(vec![k("  /                 "), d("Filter by title / artist / album / filename")]),
-        Line::from(""),
-        Line::from(h("── Tag Editor (Library → e) ───────────────────────────────")),
-        Line::from(vec![k("  Tab / Shift+Tab   "), d("Move between fields")]),
-        Line::from(vec![k("  Enter             "), d("Start typing in focused field")]),
-        Line::from(vec![k("  Esc               "), d("Stop typing / close editor")]),
-        Line::from(vec![k("  w                 "), d("Save tags to file")]),
-        Line::from(""),
-        Line::from(h("── Shared Playback ───────────────────────────────────────────────")),
-        Line::from(vec![k("  Space / p / P     "), d("Play / pause (Player / Radio / Podcasts)")]),
-        Line::from(vec![k("  n / b             "), d("Next / previous track, station or episode")]),
-        Line::from(vec![k("  s                 "), d("Stop playback (Player / Radio / Podcasts)")]),
-        Line::from(vec![k("  Shift+← / →       "), d("Seek −5 / +5 seconds")]),
-        Line::from(vec![k("  H / L             "), d("Seek −5 / +5 seconds (Vim style)")]),
-        Line::from(vec![k("  + / -             "), d("Volume up / down")]),
-        Line::from(vec![k("  r                 "), d("Cycle Repeat: Off → All → One")]),
-        Line::from(vec![k("  z                 "), d("Toggle Shuffle")]),
-        Line::from(""),
-        Line::from(h("── Player (2) ──────────────────────────────────────────────────")),
-        Line::from(vec![k("  e                 "), d("Open equalizer and presets")]),
-        Line::from(vec![k("  d / x             "), d("Remove selected item")]),
-        Line::from(vec![k("  K / J  Ctrl+↑/↓   "), d("Move item up / down")]),
-        Line::from(vec![k("  C                 "), d("Clear entire queue")]),
-        Line::from(vec![k("  v                 "), d("Cycle visualizer: Spectrum → Mirror → Waveform → Levels")]),
-        Line::from(vec![k("  V / Esc           "), d("Toggle full-window visualizer / return to Player")]),
-        Line::from(vec![k("  [ / ]             "), d("Visualizer decay slower / faster")]),
-        Line::from(vec![k("  PgUp / PgDn       "), d("Jump 10 songs / browser rows")]),
-        Line::from(vec![k("  Home / End        "), d("First / last song in queue")]),
-        Line::from(vec![k("  Insert / Shift+↑↓ "), d("Toggle selection / select while moving")]),
-        Line::from(vec![k("  * / c             "), d("Select all visible / copy selected songs")]),
-        Line::from(vec![k("  Shift+PgUp/PgDn   "), d("Scroll plain lyrics")]),
-        Line::from(""),
-        Line::from(h("── Podcasts (4) ──────────────────────────────────────────")),
-        Line::from(vec![k("  / / a             "), d("Search podcasts / add and subscribe to RSS feed URL")]),
-        Line::from(vec![k("  Tab / ← / →       "), d("Cycle search results, subscriptions and episodes")]),
-        Line::from(vec![k("  Enter / d         "), d("Open show or download and play episode / download only")]),
-        Line::from(vec![k("  f / F / R         "), d("Subscribe or unsubscribe / focus subscriptions / refresh feed")]),
-        Line::from(vec![k("  o                 "), d("Sort episodes: newest / oldest / title A–Z / title Z–A")]),
-        Line::from(vec![k("  Space / s         "), d("Pause or resume / stop; episodes saved in ~/Podcasts")]),
-        Line::from(""),
-        Line::from(h("── Radio (3) ──────────────────────────────────────────────")),
-        Line::from(vec![k("  j / k  ↑ / ↓     "), d("Move through stations")]),
-        Line::from(vec![k("  Enter             "), d("Tune in to highlighted station")]),
-        Line::from(vec![k("  Space             "), d("Pause / resume live (reconnects on resume)")]),
-        Line::from(vec![k("  n / b             "), d("Next / previous station")]),
-        Line::from(vec![k("  s                 "), d("Stop radio")]),
-        Line::from(vec![k("  f                 "), d("Toggle favorite station")]),
-        Line::from(vec![k("  F                 "), d("Show favorites only")]),
-        Line::from(vec![k("  /                 "), d("Search by name, genre or description")]),
-        Line::from(vec![k("  Esc               "), d("Clear filters")]),
-        Line::from(vec![k("  v  [ / ]          "), d("Visualizer mode / decay")]),
-        Line::from(""),
-        Line::from(h("── Library Healer (6) ─────────────────────────────────────")),
-        Line::from(vec![k("  s / Enter         "), d("Start scan  (Menu)")]),
-        Line::from(vec![k("  r                 "), d("View report  (Menu)")]),
-        Line::from(vec![k("  f                 "), d("Go to file list  (Menu / Report)")]),
-        Line::from(vec![k("  j / k  PgUp/PgDn  "), d("Navigate file list")]),
-        Line::from(vec![k("  l                 "), d("Lookup tags online  (FileList / Preview)")]),
-        Line::from(vec![k("  Enter             "), d("Preview matches  (FileList)")]),
-        Line::from(vec![k("  ← / →             "), d("Cycle between matches  (Preview)")]),
-        Line::from(vec![k("  Enter / a          "), d("Apply highlighted match  (Preview)")]),
-        Line::from(vec![k("  e                 "), d("Open tag editor  (FileList / Preview)")]),
-        Line::from(vec![k("  w / s             "), d("Save tags  (Editor)")]),
-        Line::from(vec![k("  s                 "), d("Skip file  (FileList / Preview)")]),
-        Line::from(vec![k("  Esc / q           "), d("Back")]),
-        Line::from(""),
-        Line::from(h("── General ────────────────────────────────────────────────")),
-        Line::from(vec![k("  U                 "), d("Check/retry updates or apply a pending manual update")]),
-        Line::from(vec![k("  ?                 "), d("Toggle this help  —  j / k or ↑↓ to scroll")]),
-        Line::from(vec![k("  Esc               "), d("Close dialog / cancel")]),
-        Line::from(vec![k("  q / Ctrl+C        "), d("Quit")]),
-    ];
+    match screen {
+        AppScreen::Browser => vec![
+            Line::from(h("Browser — Navigation")),
+            Line::from(vec![k("  j / k  ↑ / ↓     "), d("Move cursor")]),
+            Line::from(vec![k("  PgUp / PgDn       "), d("Jump 10 rows")]),
+            Line::from(vec![k("  Home / End        "), d("First / last item")]),
+            Line::from(vec![k("  l / →             "), d("Expand folder")]),
+            Line::from(vec![k("  ← / Backspace     "), d("Collapse folder / go to parent")]),
+            Line::from(vec![k("  Tab / Shift+Tab   "), d("Cycle focus: Files → Preview")]),
+            Line::from(h("Browser — File Operations")),
+            Line::from(vec![k("  Space             "), d("Toggle selection on file or folder")]),
+            Line::from(vec![k("  Shift+↑ / ↓       "), d("Range-select multiple items")]),
+            Line::from(vec![k("  Shift+Space       "), d("Select files in the highlighted folder or file’s folder")]),
+            Line::from(vec![k("  *                 "), d("Select all / deselect all")]),
+            Line::from(vec![k("  q                 "), d("Add selection / highlighted item to queue")]),
+            Line::from(vec![k("  a                 "), d("Add selection to a playlist")]),
+            Line::from(vec![k("  m                 "), d("Add highlighted folder to music library")]),
+            Line::from(vec![k("  v                 "), d("Copy selection (opens destination browser)")]),
+            Line::from(vec![k("  y                 "), d("Move selection (opens destination browser)")]),
+            Line::from(vec![k("  x                 "), d("Convert selected or highlighted audio")]),
+            Line::from(vec![k("  Y                 "), d("Copy path(s) to system clipboard")]),
+            Line::from(vec![k("  d                 "), d("Delete selection (asks confirmation)")]),
+            Line::from(vec![k("  F2                "), d("Rename highlighted file or folder")]),
+            Line::from(vec![k("  n                 "), d("Create new folder")]),
+            Line::from(vec![k("  h                 "), d("Toggle hidden files")]),
+            Line::from(vec![k("  M                 "), d("Open or mount MTP storage (Android / USB)")]),
+            Line::from(vec![k("  E                 "), d("Jump to external drives")]),
+            Line::from(vec![k("  /                 "), d("Search files")]),
+            Line::from(vec![k("  S                 "), d("Sync highlighted folder or current folder")]),
+        ],
+        AppScreen::Library => vec![
+            Line::from(h("Library")),
+            Line::from(vec![k("  Tab / Shift+Tab   "), d("Switch Playlists ↔ Tracks panel")]),
+            Line::from(vec![k("  j / k  ↑ / ↓     "), d("Navigate")]),
+            Line::from(vec![k("  PgUp / PgDn       "), d("Jump 10 rows")]),
+            Line::from(vec![k("  Enter             "), d("Play folder recursively / tracks from cursor")]),
+            Line::from(vec![k("  Space             "), d("Append track to queue")]),
+            Line::from(vec![k("  e                 "), d("Open tag editor for selected track")]),
+            Line::from(vec![k("  o                 "), d("Cycle sort: Default → Title → Artist → Album → Year → Duration")]),
+            Line::from(vec![k("  a                 "), d("Add track to a playlist")]),
+            Line::from(vec![k("  N                 "), d("New playlist (Playlists panel)")]),
+            Line::from(vec![k("  D                 "), d("Delete playlist (with confirmation)")]),
+            Line::from(vec![k("  x                 "), d("Remove track from current playlist")]),
+            Line::from(vec![k("  d / Delete        "), d("Hide a Library track or remove its file")]),
+            Line::from(vec![k("  R                 "), d("Re-scan music folders")]),
+            Line::from(vec![k("  A                 "), d("Choose a folder to add to the Library")]),
+            Line::from(vec![k("  F                 "), d("Manage music folders")]),
+            Line::from(vec![k("  /                 "), d("Filter by title / artist / album / filename")]),
+            Line::from(vec![k("  S                 "), d("Sync the whole music library")]),
+        ],
+        AppScreen::Queue => vec![
+            Line::from(h("Shared Playback")),
+            Line::from(vec![k("  Space / p / P     "), d("Play / pause")]),
+            Line::from(vec![k("  n / b             "), d("Next / previous track")]),
+            Line::from(vec![k("  s                 "), d("Stop playback")]),
+            Line::from(vec![k("  Shift+← / →       "), d("Seek −5 / +5 seconds")]),
+            Line::from(vec![k("  H / L             "), d("Seek −5 / +5 seconds (Vim style)")]),
+            Line::from(vec![k("  + / -             "), d("Volume up / down")]),
+            Line::from(vec![k("  r                 "), d("Cycle Repeat: Off → All → One")]),
+            Line::from(vec![k("  z                 "), d("Toggle Shuffle")]),
+            Line::from(h("Player")),
+            Line::from(vec![k("  e                 "), d("Open equalizer and presets")]),
+            Line::from(vec![k("  d / x             "), d("Remove selected item")]),
+            Line::from(vec![k("  K / J  Ctrl+↑/↓   "), d("Move item up / down")]),
+            Line::from(vec![k("  C                 "), d("Clear entire queue")]),
+            Line::from(vec![k("  v                 "), d("Cycle visualizer: Spectrum → Mirror → Waveform → Levels")]),
+            Line::from(vec![k("  V / Esc           "), d("Toggle full-window visualizer / return to Player")]),
+            Line::from(vec![k("  [ / ]             "), d("Visualizer decay slower / faster")]),
+            Line::from(vec![k("  PgUp / PgDn       "), d("Jump 10 songs")]),
+            Line::from(vec![k("  Home / End        "), d("First / last song in queue")]),
+            Line::from(vec![k("  Insert / Shift+↑↓ "), d("Toggle selection / select while moving")]),
+            Line::from(vec![k("  * / c             "), d("Select all visible / copy selected songs")]),
+            Line::from(vec![k("  Shift+PgUp/PgDn   "), d("Scroll plain lyrics")]),
+        ],
+        AppScreen::Podcasts => vec![
+            Line::from(h("Podcasts")),
+            Line::from(vec![k("  / / a             "), d("Search podcasts / add and subscribe to RSS feed URL")]),
+            Line::from(vec![k("  Tab / ← / →       "), d("Cycle search results, subscriptions and episodes")]),
+            Line::from(vec![k("  Enter / d         "), d("Open show or download and play episode / download only")]),
+            Line::from(vec![k("  f / F / R         "), d("Subscribe or unsubscribe / focus subscriptions / refresh feed")]),
+            Line::from(vec![k("  o                 "), d("Sort episodes: newest / oldest / title A–Z / title Z–A")]),
+            Line::from(vec![k("  Space / s         "), d("Pause or resume / stop; episodes saved in ~/Podcasts")]),
+        ],
+        AppScreen::Radio => vec![
+            Line::from(h("Radio")),
+            Line::from(vec![k("  j / k  ↑ / ↓     "), d("Move through stations")]),
+            Line::from(vec![k("  Enter             "), d("Tune in to highlighted station")]),
+            Line::from(vec![k("  Space             "), d("Pause / resume live (reconnects on resume)")]),
+            Line::from(vec![k("  n / b             "), d("Next / previous station")]),
+            Line::from(vec![k("  s                 "), d("Stop radio")]),
+            Line::from(vec![k("  f                 "), d("Toggle favorite station")]),
+            Line::from(vec![k("  F                 "), d("Show favorites only")]),
+            Line::from(vec![k("  /                 "), d("Search by name, genre or description")]),
+            Line::from(vec![k("  Esc               "), d("Clear filters")]),
+            Line::from(vec![k("  v  [ / ]          "), d("Visualizer mode / decay")]),
+        ],
+        AppScreen::Healer => vec![
+            Line::from(h("Library Healer")),
+            Line::from(vec![k("  s / Enter         "), d("Start scan  (Menu)")]),
+            Line::from(vec![k("  y                 "), d("Open Sync Profiles  (Menu)")]),
+            Line::from(vec![k("  n / e / d         "), d("Add / edit / delete profile  (Sync Profiles)")]),
+            Line::from(vec![k("  a / Enter         "), d("Toggle sync on connect / preview transfer  (Sync Profiles)")]),
+            Line::from(vec![k("  r                 "), d("View report  (Menu)")]),
+            Line::from(vec![k("  f                 "), d("Go to file list  (Menu / Report)")]),
+            Line::from(vec![k("  j / k  PgUp/PgDn  "), d("Navigate file list")]),
+            Line::from(vec![k("  l                 "), d("Lookup tags online  (FileList / Preview)")]),
+            Line::from(vec![k("  Enter             "), d("Preview matches  (FileList)")]),
+            Line::from(vec![k("  ← / →             "), d("Cycle between matches  (Preview)")]),
+            Line::from(vec![k("  Enter / a          "), d("Apply highlighted match  (Preview)")]),
+            Line::from(vec![k("  e                 "), d("Open tag editor  (FileList / Preview)")]),
+            Line::from(vec![k("  w / s             "), d("Save tags  (Editor)")]),
+            Line::from(vec![k("  s                 "), d("Skip file  (FileList / Preview)")]),
+            Line::from(vec![k("  Esc / q           "), d("Back")]),
+        ],
+    }
+}
+
+fn render_help_popup(f: &mut Frame, screen: AppScreen, scroll: u16) {
+    let area = centered_rect_fixed(70, (f.size().height).saturating_sub(4).min(52), f.size());
+    f.render_widget(Clear, area);
+
+    let help_text = help_lines(screen);
+    let scroll = scroll.min((help_text.len() as u16).saturating_sub(area.height.saturating_sub(2)));
 
     let popup_block = Block::default()
         .borders(Borders::ALL)
@@ -2610,6 +2732,15 @@ fn render_help_popup(f: &mut Frame, scroll: u16) {
         .block(popup_block)
         .scroll((scroll, 0));
     f.render_widget(help_para, area);
+}
+
+fn format_transfer_eta(seconds: u64) -> String {
+    match seconds {
+        0..=59 => format!("{seconds}s"),
+        60..=3599 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        3600..=86399 => format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60),
+        _ => format!("{}d {}h", seconds / 86400, seconds / 3600 % 24),
+    }
 }
 
 fn render_progress_popup(f: &mut Frame, progress: &crate::app::FileOperationProgress) {
@@ -2630,18 +2761,19 @@ fn render_progress_popup(f: &mut Frame, progress: &crate::app::FileOperationProg
         .border_style(Style::default().fg(border_color))
         .title(format!(" {} Files ", progress.op_type));
 
-    // Si tenemos info de bytes jalamos porcentaje por bytes; si no, por archivos completados
-    let percent = if progress.total_bytes > 0 {
-        (progress.bytes_copied as f64 / progress.total_bytes as f64 * 100.0).min(100.0) as u16
+    let ratio = if progress.finished && progress.error.is_none() && !progress.canceled {
+        1.0
+    } else if progress.total_bytes > 0 {
+        (progress.bytes_copied as f64 / progress.total_bytes as f64).min(0.99)
     } else if progress.total_files > 0 {
-        (progress.completed_files as f32 / progress.total_files as f32 * 100.0) as u16
+        (progress.completed_files as f64 / progress.total_files as f64).min(0.99)
     } else {
-        100
+        0.0
     };
-
+    let percent = (ratio * 100.0) as u16;
     let bar_width = area.width.saturating_sub(4) as usize;
-    let filled_width = (bar_width * percent as usize / 100).min(bar_width);
-    let empty_width = bar_width.saturating_sub(filled_width);
+    let filled_width = (bar_width as f64 * ratio) as usize;
+    let empty_width = bar_width - filled_width;
     let progress_bar_str = format!(
         "{}{}",
         "█".repeat(filled_width),
@@ -2650,7 +2782,7 @@ fn render_progress_popup(f: &mut Frame, progress: &crate::app::FileOperationProg
 
     let progress_details_str = if progress.total_bytes > 0 {
         format!(
-            " {} {} of {} files ({} / {}) - {}%",
+            " {} {} of {} items ({} / {}) - {}%",
             progress.op_type,
             progress.completed_files,
             progress.total_files,
@@ -2660,10 +2792,11 @@ fn render_progress_popup(f: &mut Frame, progress: &crate::app::FileOperationProg
         )
     } else {
         format!(
-            " {} {} of {} files...",
+            " {} {} of {} items - {}%",
             progress.op_type,
             progress.completed_files,
-            progress.total_files
+            progress.total_files,
+            percent
         )
     };
 
@@ -2684,16 +2817,36 @@ fn render_progress_popup(f: &mut Frame, progress: &crate::app::FileOperationProg
         details.push(Line::from(Span::styled(" Press Esc or Enter to acknowledge ", Style::default().fg(crate::theme::current().muted))));
     } else if progress.canceled {
         details.push(Line::from(vec![
-            Span::styled(" Canceled ", Style::default().fg(crate::theme::current().accent_alt).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                if progress.finished { " Canceled " } else { " Canceling… " },
+                Style::default().fg(crate::theme::current().accent_alt).add_modifier(Modifier::BOLD),
+            ),
         ]));
         details.push(Line::from(""));
-        details.push(Line::from(Span::styled(" Press Esc or Enter to dismiss ", Style::default().fg(crate::theme::current().muted))));
+        if progress.finished {
+            details.push(Line::from(Span::styled(" Press Esc or Enter to dismiss ", Style::default().fg(crate::theme::current().muted))));
+        }
     } else {
         details.push(Line::from(vec![
-            Span::styled(" Current: ", Style::default().fg(crate::theme::current().muted)),
-            Span::styled(&progress.current_file, Style::default().fg(crate::theme::current().foreground)),
+            Span::styled(
+                if progress.finalizing_file { " Finishing: " } else { " " },
+                Style::default().fg(crate::theme::current().muted),
+            ),
+            Span::styled(
+                if progress.current_file.is_empty() { "Preparing transfer…" } else { &progress.current_file },
+                Style::default().fg(crate::theme::current().foreground),
+            ),
         ]));
-        details.push(Line::from(""));
+        let transfer_line = progress.transfer_estimate().map(|(rate, seconds)| {
+            format!(" {}/s · About {} left", format_size(rate), format_transfer_eta(seconds))
+        }).unwrap_or_else(|| {
+            if progress.total_bytes > progress.bytes_copied && !progress.current_file.is_empty() {
+                " Estimating time remaining…".to_owned()
+            } else {
+                String::new()
+            }
+        });
+        details.push(Line::styled(transfer_line, Style::default().fg(crate::theme::current().muted)));
         details.push(Line::from(Span::styled(" Press Esc to cancel ", Style::default().fg(crate::theme::current().muted))));
     }
 
@@ -3801,6 +3954,7 @@ fn render_tag_editor_popup(f: &mut Frame, app: &App) {
 fn render_healer(f: &mut Frame, app: &mut App, area: Rect) {
     match app.healer.screen {
         HealerScreen::Menu     => render_healer_menu(f, app, area),
+        HealerScreen::SyncProfiles => render_sync_profiles(f, app, area),
         HealerScreen::Scanning => render_healer_scanning(f, app, area),
         HealerScreen::Report   => render_healer_report(f, app, area),
         HealerScreen::FileList => render_healer_filelist(f, app, area),
@@ -3840,12 +3994,52 @@ fn render_healer_menu(f: &mut Frame, app: &App, area: Rect) {
         Line::from(Span::styled("  [s/Enter]  Scan library", Style::default().fg(crate::theme::current().accent))),
         Line::from(Span::styled("  [r]        View report", Style::default().fg(crate::theme::current().accent))),
         Line::from(Span::styled("  [f]        Browse files with issues", Style::default().fg(crate::theme::current().accent))),
+        Line::from(Span::styled("  [y]        Sync Profiles", Style::default().fg(crate::theme::current().accent))),
         Line::from(""),
         Line::from(Span::styled("  [1] Browser  [2] Queue  [3] Library  [Esc] Back", Style::default().fg(crate::theme::current().muted))),
     ];
 
     let para = Paragraph::new(lines).block(block);
     f.render_widget(para, area);
+}
+
+fn render_sync_profiles(f: &mut Frame, app: &App, area: Rect) {
+    use crate::sync::Source;
+    let rows = Layout::default().direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(5)]).split(area);
+    let profiles: Vec<_> = app.sync_profiles.iter().map(|(name, profile)| {
+        let source = match &profile.source {
+            Source::Folder(path) => path.display().to_string(),
+            Source::Library => "Music library".into(),
+        };
+        let destination = if let Some(phone) = &profile.phone {
+            format!("{phone}{}", profile.destination.display())
+        } else {
+            profile.destination.display().to_string()
+        };
+        ListItem::new(vec![
+            Line::from(format!("{name}  ·  On connect: {}", if profile.on_connect { "On" } else { "Off" })),
+            Line::from(format!("  {source} → {destination}")),
+        ])
+    }).collect();
+    let mut selection = ListState::default().with_selected((!profiles.is_empty()).then_some(app.sync_profile_index));
+    let block = Block::default().title(" Sync Profiles ").borders(Borders::ALL);
+    if profiles.is_empty() {
+        f.render_widget(Paragraph::new("No sync profiles. Press n to add one.").block(block), rows[0]);
+    } else {
+        f.render_stateful_widget(List::new(profiles).block(block).highlight_symbol("› ")
+            .highlight_style(Style::default().fg(crate::theme::current().accent)), rows[0], &mut selection);
+    }
+    let devices = if app.mtp_phones.is_empty() {
+        "No Android phones detected".into()
+    } else {
+        app.mtp_phones.iter().map(|phone| phone.name.as_str()).collect::<Vec<_>>().join(", ")
+    };
+    f.render_widget(Paragraph::new(vec![
+        Line::from(devices),
+        Line::from(app.sync_profile_message.as_str()),
+        Line::from("n Add  e Edit  d Delete  a Toggle on connect  Enter Preview  Esc Back"),
+    ]).wrap(Wrap { trim: false }), rows[1]);
 }
 
 fn render_healer_scanning(f: &mut Frame, app: &App, area: Rect) {
@@ -4366,5 +4560,22 @@ mod duration_label_tests {
         assert_eq!(right_aligned_duration("Song", "03:45", 0), "");
         assert_eq!(right_aligned_duration("Song", "03:45", 5), "03:45");
         assert_eq!(format_time(3723), "1:02:03");
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn help_only_shows_current_screen_shortcuts() {
+    for (_, _, screen) in AppScreen::TABS {
+        let text: String = help_lines(screen).into_iter()
+            .flat_map(|line| line.spans.into_iter().map(|span| span.content.into_owned()))
+            .collect();
+        assert_eq!(text.contains("Open equalizer"), screen == AppScreen::Queue);
+        assert_eq!(text.contains("Sync highlighted folder"), screen == AppScreen::Browser);
+        assert_eq!(text.contains("Sync the whole music library"), screen == AppScreen::Library);
+        assert_eq!(text.contains("Tune in"), screen == AppScreen::Radio);
+        assert_eq!(text.contains("Search podcasts"), screen == AppScreen::Podcasts);
+        assert_eq!(text.contains("Start scan"), screen == AppScreen::Healer);
     }
 }

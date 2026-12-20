@@ -83,6 +83,12 @@ pub enum DestBrowserFocus {
     Dirs,
 }
 
+#[derive(Clone)]
+pub enum QuickTarget {
+    Directory(PathBuf),
+    Phone(String),
+}
+
 pub struct DestBrowserState {
     pub current_dir: PathBuf,
     pub dirs: Vec<PathBuf>,
@@ -90,7 +96,10 @@ pub struct DestBrowserState {
     pub dir_scroll: usize,
     pub first_dir_index: usize,
     pub folder_error: Option<String>,
-    pub quick_paths: Vec<(String, PathBuf)>,
+    pub quick_paths: Vec<(String, QuickTarget)>,
+    phone_scan: Option<std::sync::mpsc::Receiver<Vec<crate::mtp::Phone>>>,
+    phone_mount: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    pub phone_status: Option<String>,
     pub quick_index: usize,
     pub focus: DestBrowserFocus,
     pub is_move: bool,
@@ -105,6 +114,13 @@ impl DestBrowserState {
         is_move: bool,
         allow_create_folder: bool,
     ) -> Self {
+        let phone_scan = if cfg!(target_os = "linux") {
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::spawn(move || { let _ = tx.send(crate::mtp::discover()); });
+            Some(rx)
+        } else {
+            None
+        };
         Self {
             current_dir: start_dir,
             dirs: Vec::new(),
@@ -112,12 +128,48 @@ impl DestBrowserState {
             dir_scroll: 0,
             first_dir_index: 1 + usize::from(allow_create_folder),
             folder_error: None,
-            quick_paths,
+            quick_paths: quick_paths.into_iter()
+                .map(|(label, path)| (label, QuickTarget::Directory(path)))
+                .collect(),
+            phone_scan,
+            phone_mount: None,
+            phone_status: None,
             quick_index: 0,
             focus: DestBrowserFocus::Quick,
             is_move,
             loading: false,
             pending_dirs: None,
+        }
+    }
+
+    fn poll_phones(&mut self) {
+        if let Some(phones) = self.phone_scan.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.phone_scan = None;
+            for phone in phones {
+                if let Some(path) = crate::mtp::mounted_phone(&phone.uri) {
+                    if let Some((label, _)) = self.quick_paths.iter_mut().find(|(_, target)| {
+                        matches!(target, QuickTarget::Directory(existing) if *existing == path)
+                    }) {
+                        *label = phone.name;
+                    } else {
+                        self.quick_paths.push((phone.name, QuickTarget::Directory(path)));
+                    }
+                } else {
+                    self.quick_paths.push((phone.name, QuickTarget::Phone(phone.uri)));
+                }
+            }
+        }
+        if let Some(result) = self.phone_mount.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.phone_mount = None;
+            match result {
+                Ok(path) => {
+                    self.quick_paths[self.quick_index].1 = QuickTarget::Directory(path.clone());
+                    self.phone_status = None;
+                    self.navigate_to(path);
+                    self.focus = DestBrowserFocus::Dirs;
+                }
+                Err(error) => self.phone_status = Some(error),
+            }
         }
     }
 
@@ -223,6 +275,10 @@ pub enum InputMode {
     CreateCollection,
     AddToCollectionList,
     CopyPath,
+    Sync,
+    SyncProfileName,
+    SyncProfileSource,
+    SyncProfileDelete,
     MovePath,
     ConfirmDelete,
     RemoveLibraryTrack,
@@ -236,6 +292,18 @@ pub enum InputMode {
     ConfirmUpdate,
     ConvertAudio,
     FullscreenVisualizer,
+}
+
+pub(crate) enum SyncDialog {
+    Planning(std::sync::mpsc::Receiver<anyhow::Result<crate::sync::Plan>>),
+    Preview(crate::sync::Plan),
+    Transferring(std::sync::mpsc::Receiver<SyncUpdate>, String),
+    Result(String),
+}
+
+pub(crate) enum SyncUpdate {
+    Progress(String),
+    Finished(anyhow::Result<()>),
 }
 
 #[derive(Default)]
@@ -259,14 +327,49 @@ impl AudioConversion {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct TransferRate {
+    sample: Option<(std::time::Instant, u64)>,
+    bytes_per_second: Option<f64>,
+}
+
+impl TransferRate {
+    fn update(&mut self, now: std::time::Instant, bytes: u64, paused: bool) {
+        if paused {
+            self.sample = None;
+            return;
+        }
+        let Some((last_sample, last_bytes)) = self.sample else {
+            self.sample = Some((now, bytes));
+            return;
+        };
+        let elapsed = now.duration_since(last_sample).as_secs_f64();
+        if elapsed < 1.0 {
+            return;
+        }
+        let recent_rate = bytes.saturating_sub(last_bytes) as f64 / elapsed;
+        self.bytes_per_second = match self.bytes_per_second {
+            Some(previous) => Some(previous * 0.65 + recent_rate * 0.35),
+            None if recent_rate > 0.0 => Some(recent_rate),
+            None => None,
+        };
+        self.sample = Some((now, bytes));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FileOperationProgress {
     pub op_type: String,
     pub current_file: String,
+    pub finalizing_file: bool,
+    #[cfg(target_os = "linux")]
+    native_cancel: gio::Cancellable,
     pub completed_files: usize,
     pub total_files: usize,
     pub bytes_copied: u64,
     pub total_bytes: u64,
+    sizing: bool,
+    transfer_rate: TransferRate,
     pub finished: bool,
     pub error: Option<String>,
     pub canceled: bool,
@@ -276,6 +379,25 @@ pub struct FileOperationProgress {
     pub conflict_action: Option<ConflictAction>,
     pub replace_all: bool,
     pub skip_all: bool,
+}
+
+impl FileOperationProgress {
+    pub fn transfer_estimate(&self) -> Option<(u64, u64)> {
+        let rate = self.transfer_rate.bytes_per_second?;
+        let remaining = self.total_bytes.saturating_sub(self.bytes_copied);
+        if self.sizing || self.finished || self.canceled || self.conflict_file.is_some()
+            || remaining == 0 || rate < 1.0
+        {
+            return None;
+        }
+        Some((rate.round() as u64, (remaining as f64 / rate).ceil() as u64))
+    }
+
+    fn prepare_complete(&mut self, total_bytes: u64) {
+        self.total_bytes = total_bytes;
+        self.sizing = false;
+        self.transfer_rate.update(std::time::Instant::now(), 0, false);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -301,6 +423,18 @@ pub struct App {
     pub input_value: String,
     pub input_cursor: usize,
     pub show_help: bool,
+    pub(crate) sync_source: Option<crate::sync::Source>,
+    pub(crate) sync_dialog: Option<SyncDialog>,
+    pub(crate) sync_scroll: usize,
+    pub(crate) sync_hidden: bool,
+    pub(crate) sync_description: &'static str,
+    pub(crate) sync_cancel: crate::sync::Cancellation,
+    pub(crate) sync_profiles: Vec<(String, crate::sync::Profile)>,
+    pub(crate) sync_profile_index: usize,
+    pub(crate) sync_profile_message: String,
+    sync_profile_draft: Option<(String, Option<crate::sync::Profile>)>,
+    auto_synced: std::collections::HashSet<String>,
+    sync_phone_refresh: bool,
     pub equalizer: crate::equalizer::Settings,
     pub equalizer_band: usize,
     pub equalizer_preset: usize,
@@ -360,9 +494,13 @@ pub struct App {
     pub last_operation_dest: String,
     pub picker: Option<ratatui_image::picker::Picker>,
     pub external_drives: Vec<PathBuf>,
+    pub mtp_phones: Vec<crate::mtp::Phone>,
+    mtp_scan: Option<std::sync::mpsc::Receiver<Vec<crate::mtp::Phone>>>,
+    last_mtp_scan: Option<std::time::Instant>,
     pub drive_scan_ticks: u16,
     automount: crate::automount::AutoMounter,
     pub dest_browser: Option<DestBrowserState>,
+    pending_mtp_jump: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     pub conflict_condvar: Arc<Condvar>,
     pub library: LibraryState,
     pub pending_delete_playlist: Option<String>,
@@ -393,47 +531,6 @@ pub struct App {
     pub theme: crate::theme::Theme,
     _theme_watcher: Option<RecommendedWatcher>,
     event_tx: std::sync::mpsc::Sender<Event>,
-}
-
-// Escanea interfaces USB buscando dispositivos MTP (clase 06 = Still Image / MTP)
-pub fn scan_usb_mtp_devices() -> Vec<(u32, u32, String)> {
-    let mut devices: Vec<(u32, u32, String)> = Vec::new();
-    let sys_usb = std::path::Path::new("/sys/bus/usb/devices");
-    let Ok(entries) = std::fs::read_dir(sys_usb) else {
-        return devices;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.contains(':') {
-            continue;
-        }
-        let iface_path = entry.path();
-        let class = std::fs::read_to_string(iface_path.join("bInterfaceClass"))
-            .unwrap_or_default();
-        if class.trim() != "06" {
-            continue;
-        }
-        let dev_name = name.split(':').next().unwrap_or(&name);
-        let dev_path = sys_usb.join(dev_name);
-        let bus = std::fs::read_to_string(dev_path.join("busnum"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok());
-        let dev = std::fs::read_to_string(dev_path.join("devnum"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok());
-        let (Some(bus), Some(dev)) = (bus, dev) else {
-            continue;
-        };
-        if devices.iter().any(|(b, d, _)| *b == bus && *d == dev) {
-            continue;
-        }
-        let product = std::fs::read_to_string(dev_path.join("product"))
-            .unwrap_or_else(|_| "Unknown Device".to_string())
-            .trim()
-            .to_string();
-        devices.push((bus, dev, product));
-    }
-    devices
 }
 
 // Decodifica el nombre de display de una ruta MTP tipo gvfs (viene URL-encoded con host=...)
@@ -720,6 +817,18 @@ impl App {
             input_value: String::new(),
             input_cursor: 0,
             show_help: false,
+            sync_source: None,
+            sync_dialog: None,
+            sync_scroll: 0,
+            sync_hidden: false,
+            sync_description: "files between folders",
+            sync_cancel: Default::default(),
+            sync_profiles: crate::sync::list_profiles().unwrap_or_default(),
+            sync_profile_index: 0,
+            sync_profile_message: String::new(),
+            sync_profile_draft: None,
+            auto_synced: Default::default(),
+            sync_phone_refresh: false,
             equalizer,
             equalizer_band: 0,
             equalizer_preset: 0,
@@ -781,9 +890,13 @@ impl App {
             last_operation_dest: String::new(),
             picker,
             external_drives: scan_external_drives(),
+            mtp_phones: Vec::new(),
+            mtp_scan: None,
+            last_mtp_scan: None,
             drive_scan_ticks: 0,
             automount: crate::automount::AutoMounter::default(),
             dest_browser: None,
+            pending_mtp_jump: None,
             conflict_condvar: Arc::new(Condvar::new()),
             library: LibraryState::new(),
             pending_delete_playlist: None,
@@ -872,29 +985,6 @@ impl App {
         }
     }
 
-    fn gvfs_mtp_paths_list() -> Vec<PathBuf> {
-        let uid_str = std::process::Command::new("id")
-            .arg("-u")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|| "1000".to_string());
-        let gvfs_dir = PathBuf::from(format!("/run/user/{}/gvfs", uid_str));
-        let mut result = Vec::new();
-        if gvfs_dir.is_dir()
-            && let Ok(entries) = std::fs::read_dir(&gvfs_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    if name.starts_with("mtp:") || name.starts_with("gphoto2:") {
-                        result.push(p);
-                    }
-                }
-            }
-        result
-    }
-
     fn build_quick_paths(&self) -> Vec<(String, PathBuf)> {
         let mut paths: Vec<(String, PathBuf)> = Vec::new();
         for drive in scan_external_drives() {
@@ -904,7 +994,7 @@ impl App {
                 .unwrap_or_else(|| drive.to_string_lossy().into_owned());
             paths.push((name, drive));
         }
-        for mtp_path in Self::gvfs_mtp_paths_list() {
+        for mtp_path in crate::mtp::mounted_paths() {
             let name = mtp_display_name(&mtp_path);
             paths.push((name, mtp_path));
         }
@@ -929,42 +1019,51 @@ impl App {
         self.input_mode = if is_move { InputMode::MovePath } else { InputMode::CopyPath };
     }
 
-    // Si no hay dispositivos montados, intenta montarlos con gio antes de navegar
-    fn jump_to_mtp(&mut self) {
-        let uid = std::env::var("UID")
-            .unwrap_or_else(|_| {
-                if let Ok(output) = std::process::Command::new("id").arg("-u").output() {
-                    String::from_utf8_lossy(&output.stdout).trim().to_string()
-                } else {
-                    "1000".to_string()
-                }
-            });
-
-        let gvfs_path = std::path::PathBuf::from(format!("/run/user/{}/gvfs", uid));
-        if !gvfs_path.exists() {
+    fn poll_mtp_devices(&mut self) {
+        if !cfg!(target_os = "linux") {
             return;
         }
-
-        let mut mtp_paths = Self::gvfs_mtp_paths_list();
-
-        if mtp_paths.is_empty() {
-            for (bus, dev, _) in scan_usb_mtp_devices() {
-                let uri = format!("mtp://[usb:{:03},{:03}]/", bus, dev);
-                let _ = std::process::Command::new("gio")
-                    .arg("mount")
-                    .arg(&uri)
-                    .output();
+        if let Some(result) = self.mtp_scan.as_ref().map(|rx| rx.try_recv()) {
+            match result {
+                Ok(phones) => {
+                    self.mtp_phones = phones;
+                    self.sync_phone_refresh = true;
+                    self.mtp_scan = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.mtp_scan = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
-            mtp_paths = Self::gvfs_mtp_paths_list();
         }
+        if (self.screen == AppScreen::Browser || self.healer.screen == HealerScreen::SyncProfiles
+                || self.sync_profiles.iter().any(|(_, profile)| profile.on_connect))
+            && self.mtp_scan.is_none()
+            && self.last_mtp_scan.is_none_or(|last| last.elapsed().as_secs() >= 3)
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.mtp_scan = Some(rx);
+            self.last_mtp_scan = Some(std::time::Instant::now());
+            thread::spawn(move || {
+                let _ = tx.send(crate::mtp::discover());
+            });
+        }
+    }
 
-        if !mtp_paths.is_empty() {
-            self.browser.current_dir = mtp_paths[0].clone();
-        } else {
-            self.browser.current_dir = gvfs_path;
+    fn jump_to_mtp(&mut self) {
+        if self.pending_mtp_jump.is_some() {
+            return;
         }
-        self.browser.refresh();
-        self.browser.file_index = 0;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_mtp_jump = Some(rx);
+        thread::spawn(move || {
+            let result = crate::mtp::mounted_paths().into_iter().next().map(Ok)
+                .unwrap_or_else(|| {
+                    crate::mtp::discover().first()
+                        .ok_or_else(|| "No MTP phone found. Unlock it and enable USB File transfer.".to_owned())
+                        .and_then(|phone| crate::mtp::mount_phone(&phone.uri))
+                });
+            let _ = tx.send(result);
+        });
+        self.notification = Some(("Opening MTP storage…".to_owned(), 60));
     }
 
     fn resize_previews(&mut self) {
@@ -997,6 +1096,9 @@ impl App {
             Event::Paste(content) => self.handle_paste(content),
             Event::Resize => self.resize_previews(),
             Event::Tick => {
+                self.poll_mtp_devices();
+                self.poll_sync();
+                self.poll_auto_sync();
                 self.search.poll();
                 self.podcasts.poll();
                 if let Some(path) = self.podcasts.play_ready.take() {
@@ -1059,18 +1161,40 @@ impl App {
                 }
                 if let Some(ref mut db) = self.dest_browser {
                     db.poll_pending();
+                    db.poll_phones();
+                }
+                if let Some(result) = self.pending_mtp_jump.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                    self.pending_mtp_jump = None;
+                    match result {
+                        Ok(path) if self.screen == AppScreen::Browser && self.input_mode == InputMode::Normal => {
+                            self.browser.current_dir = path;
+                            self.browser.refresh();
+                            self.browser.file_index = 0;
+                            self.notification = None;
+                        }
+                        Ok(_) => self.notification = Some(("MTP storage is ready".to_owned(), 60)),
+                        Err(error) => self.notification = Some((error, 100)),
+                    }
                 }
                 // Si la operación terminó limpia sin errores, refresca el browser automáticamente
                 let mut should_refresh = false;
                 {
-                    let p = self.file_progress.lock().unwrap();
-                    if let Some(ref state) = *p
-                        && state.finished && state.error.is_none() && !state.canceled {
-                            should_refresh = true;
+                    let mut progress = self.file_progress.lock().unwrap();
+                    if let Some(state) = progress.as_mut() {
+                        should_refresh = state.finished && state.error.is_none() && !state.canceled;
+                        if !state.sizing && !state.finished && !state.canceled {
+                            state.transfer_rate.update(
+                                std::time::Instant::now(),
+                                state.bytes_copied,
+                                state.conflict_file.is_some(),
+                            );
                         }
+                    }
                 }
                 if should_refresh {
-                    *self.file_progress.lock().unwrap() = None;
+                    if let Some(state) = self.file_progress.lock().unwrap().take() {
+                        self.notification = Some((format!("{} complete", state.op_type), 60));
+                    }
                     self.browser.clear_selections();
                     self.browser.refresh();
                 }
@@ -1340,12 +1464,18 @@ impl App {
             return;
         }
 
+        if self.input_mode == InputMode::Normal && self.sync_hidden && key.code == KeyCode::F(8) {
+            self.sync_hidden = false;
+            self.input_mode = InputMode::Sync;
+            return;
+        }
+
         if self.screen == AppScreen::Podcasts && self.input_mode == InputMode::Normal && self.podcasts.prompt.is_some() {
             self.podcasts.edit_key(key);
             return;
         }
 
-        if matches!(self.input_mode, InputMode::Normal | InputMode::FullscreenVisualizer)
+        if !self.show_help && matches!(self.input_mode, InputMode::Normal | InputMode::FullscreenVisualizer)
             && key.code == KeyCode::Char('q') {
                 self.quit();
                 return;
@@ -1355,6 +1485,8 @@ impl App {
         if self.is_file_operation_active() {
             let mut dismiss = false;
             let mut notify_conflict = false;
+            #[cfg(target_os = "linux")]
+            let mut cancel_upload = None;
             {
                 let mut p = self.file_progress.lock().unwrap();
                 if let Some(ref mut state) = *p {
@@ -1370,15 +1502,22 @@ impl App {
                             state.conflict_action = Some(action);
                             notify_conflict = true;
                         }
-                    } else if state.finished || state.error.is_some() || state.canceled {
+                    } else if state.finished || state.error.is_some() {
                         if key.code == KeyCode::Esc || key.code == KeyCode::Enter {
                             dismiss = true;
                         }
-                    } else if key.code == KeyCode::Esc {
+                    } else if key.code == KeyCode::Esc && !state.canceled {
                         state.canceled = true;
                         state.current_file = "Canceling...".to_string();
+                        #[cfg(target_os = "linux")]
+                        { cancel_upload = Some(state.native_cancel.clone()); }
                     }
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(cancellable) = cancel_upload {
+                use gio::prelude::CancellableExt;
+                cancellable.cancel();
             }
             if notify_conflict {
                 self.conflict_condvar.notify_one();
@@ -1422,7 +1561,9 @@ impl App {
             InputMode::CreateCollection => self.handle_create_collection_key(key),
             InputMode::AddToCollectionList => self.handle_add_to_collection_list_key(key),
             InputMode::CopyPath => self.handle_dest_browser_key(key),
-            InputMode::MovePath | InputMode::AddMusicFolder => self.handle_dest_browser_key(key),
+            InputMode::Sync => self.handle_sync_key(key),
+            InputMode::SyncProfileName | InputMode::SyncProfileDelete => self.handle_sync_profile_input(key),
+            InputMode::MovePath | InputMode::AddMusicFolder | InputMode::SyncProfileSource => self.handle_dest_browser_key(key),
             InputMode::ConfirmDelete => self.handle_confirm_delete_key(key),
             InputMode::RemoveLibraryTrack => self.handle_library_removal_key(key),
             InputMode::Rename => self.handle_rename_key(key),
@@ -1474,6 +1615,30 @@ impl App {
                 AppScreen::Library if self.library.scan_state == ScanState::Idle => self.scan_library(),
                 _ => {}
             }
+            return;
+        }
+
+        if key.code == KeyCode::Char('S') && plain_or_shift {
+            let source = match self.screen {
+                AppScreen::Browser => Some(crate::sync::Source::Folder(
+                    self.browser.files.get(self.browser.file_index)
+                        .filter(|item| item.is_dir && self.browser.focused_pane == PaneType::Files)
+                        .map_or_else(|| self.browser.current_dir.clone(), |item| item.path.clone()),
+                )),
+                AppScreen::Library => Some(crate::sync::Source::Library),
+                _ => None,
+            };
+            if let Some(source) = source {
+                if self.sync_dialog.is_some() { return; }
+                self.open_dest_browser(false);
+                self.sync_source = Some(source);
+                return;
+            }
+        }
+
+        if key.code == KeyCode::Char('?') && plain_or_shift {
+            self.show_help = true;
+            self.help_scroll = 0;
             return;
         }
 
@@ -1599,10 +1764,6 @@ impl App {
                         PaneType::Preview => PaneType::Files,
                     };
                 }
-            }
-            KeyCode::Char('?') => {
-                self.show_help = true;
-                self.help_scroll = 0;
             }
             KeyCode::Char('Q') => {
                 if self.screen == AppScreen::Queue {
@@ -2622,13 +2783,20 @@ impl App {
     }
 
     fn handle_dest_browser_key(&mut self, key: KeyEvent) {
-        let adding_folder = self.input_mode == InputMode::AddMusicFolder;
+        let selecting_sync_source = self.input_mode == InputMode::SyncProfileSource;
+        let selecting_folder = selecting_sync_source || self.input_mode == InputMode::AddMusicFolder;
+        if key.code != KeyCode::Esc && self.dest_browser.as_ref().is_some_and(|db| db.phone_mount.is_some()) {
+            return;
+        }
         match key.code {
             KeyCode::Esc => {
                 self.dest_browser = None;
+                self.sync_source = None;
+                self.sync_profile_draft = None;
                 self.input_mode = InputMode::Normal;
             }
-            KeyCode::Enter if adding_folder => {
+            KeyCode::Char('L') if selecting_sync_source => self.choose_sync_source(crate::sync::Source::Library),
+            KeyCode::Enter if selecting_folder => {
                 if let Some(picker) = &self.dest_browser
                     && picker.focus == DestBrowserFocus::Dirs
                     && !picker.loading
@@ -2640,20 +2808,25 @@ impl App {
                     };
                     self.dest_browser = None;
                     self.input_mode = InputMode::Normal;
-                    self.add_library_folder(&path);
+                    if selecting_sync_source {
+                        self.choose_sync_source(crate::sync::Source::Folder(path));
+                    } else {
+                        self.add_library_folder(&path);
+                    }
                 } else if self.dest_browser.as_ref().is_some_and(|picker| picker.focus == DestBrowserFocus::Quick) {
                     self.dest_browser_quick_key(key);
                 }
             }
             KeyCode::Tab => {
                 if let Some(ref mut db) = self.dest_browser {
+                    db.phone_status = None;
                     db.focus = match db.focus {
                         DestBrowserFocus::Quick => DestBrowserFocus::Dirs,
                         DestBrowserFocus::Dirs => DestBrowserFocus::Quick,
                     };
                 }
             }
-            KeyCode::Char('c') | KeyCode::Char('C') if !adding_folder => {
+            KeyCode::Char('c') | KeyCode::Char('C') if !selecting_folder => {
                 self.confirm_transfer_destination();
             }
             _ => {
@@ -2683,13 +2856,22 @@ impl App {
                 }
             }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
-                let dir = self.dest_browser
-                    .as_ref()
-                    .and_then(|db| db.quick_paths.get(db.quick_index))
-                    .map(|(_, p)| p.clone());
-                if let (Some(dir), Some(ref mut db)) = (dir, self.dest_browser.as_mut()) {
-                    db.navigate_to(dir);
-                    db.focus = DestBrowserFocus::Dirs;
+                if let Some(db) = &mut self.dest_browser
+                    && let Some((_, target)) = db.quick_paths.get(db.quick_index).cloned()
+                {
+                    db.phone_status = None;
+                    match target {
+                        QuickTarget::Directory(path) => {
+                            db.navigate_to(path);
+                            db.focus = DestBrowserFocus::Dirs;
+                        }
+                        QuickTarget::Phone(uri) => {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            db.phone_mount = Some(rx);
+                            db.phone_status = Some("Mounting phone…".to_owned());
+                            thread::spawn(move || { let _ = tx.send(crate::mtp::mount_phone(&uri)); });
+                        }
+                    }
                 }
             }
             _ => {}
@@ -2731,11 +2913,263 @@ impl App {
         }
     }
 
+    fn sync_description(source: &crate::sync::Source, phone: bool) -> &'static str {
+        use crate::sync::Source;
+        match (source, phone) {
+            (Source::Library, true) => "music library to phone",
+            (Source::Library, false) => "music library to folder",
+            (Source::Folder(_), true) => "files to phone",
+            (Source::Folder(_), false) => "files between folders",
+        }
+    }
+
     fn confirm_transfer_destination(&mut self) {
         if let Some(db) = self.dest_browser.take() {
             self.last_operation_dest = db.current_dir.to_string_lossy().into_owned();
             self.input_mode = InputMode::Normal;
-            self.start_file_operation(db.current_dir, db.is_move);
+            if let Some(source) = self.sync_source.take() {
+                if let Some((name, previous)) = self.sync_profile_draft.take() {
+                    let result = crate::sync::profile_for_picker(source, db.current_dir).and_then(|mut profile| {
+                        profile.on_connect = previous.as_ref().is_some_and(|old| old.on_connect
+                            && old.phone == profile.phone && old.destination == profile.destination)
+                            && crate::sync::can_auto_sync(&profile);
+                        crate::sync::save_profile(&name.clone().into(), &profile, previous.is_some())
+                    });
+                    self.profile_feedback(result, "Profile saved.");
+                } else {
+                    #[cfg(target_os = "linux")]
+                    let phone = crate::mtp::destination_uri(&db.current_dir).is_some();
+                    #[cfg(not(target_os = "linux"))]
+                    let phone = false;
+                    self.sync_description = Self::sync_description(&source, phone);
+                    self.start_sync_preview(move |cancel| crate::sync::plan_for_picker(source, db.current_dir, cancel));
+                }
+            } else {
+                self.start_file_operation(db.current_dir, db.is_move);
+            }
+        }
+    }
+
+    fn start_sync_preview(&mut self, plan: impl FnOnce(&crate::sync::Cancellation) -> anyhow::Result<crate::sync::Plan> + Send + 'static) {
+        let (send, receive) = std::sync::mpsc::channel();
+        self.sync_dialog = Some(SyncDialog::Planning(receive));
+        self.sync_scroll = 0;
+        self.sync_hidden = false;
+        self.sync_cancel = Default::default();
+        let cancel = self.sync_cancel.clone();
+        self.input_mode = InputMode::Sync;
+        thread::spawn(move || { let _ = send.send(plan(&cancel)); });
+    }
+
+    fn poll_auto_sync(&mut self) {
+        if self.sync_phone_refresh {
+            self.sync_phone_refresh = false;
+            self.auto_synced.retain(|name| self.sync_profiles.iter().any(|(profile_name, profile)|
+                name == profile_name && crate::sync::phone_connected(profile, &self.mtp_phones)));
+        }
+        if self.input_mode != InputMode::Normal || self.sync_dialog.is_some() || self.show_help || self.is_file_operation_active()
+            || self.podcasts.prompt.is_some() || self.library.tag_editor.is_some()
+            || self.library.bulk_tag_editor.is_some() {
+            return;
+        }
+        let Some((name, profile)) = self.sync_profiles.iter().find(|(name, profile)| profile.on_connect
+            && !self.auto_synced.contains(name) && crate::sync::can_auto_sync(profile)
+            && crate::sync::phone_connected(profile, &self.mtp_phones))
+            .cloned() else { return; };
+        self.auto_synced.insert(name.clone());
+        self.sync_description = Self::sync_description(&profile.source, profile.phone.is_some());
+        self.start_sync_transfer(&format!("Preparing {name}…"), move |cancel| crate::sync::plan_named(&name.into(), profile, cancel));
+    }
+
+    fn start_sync_transfer(&mut self, message: &str,
+        plan: impl FnOnce(&crate::sync::Cancellation) -> anyhow::Result<crate::sync::Plan> + Send + 'static) {
+        let (send, receive) = std::sync::mpsc::channel();
+        self.input_mode = InputMode::Sync;
+        self.sync_hidden = false;
+        self.sync_cancel = Default::default();
+        let cancel = self.sync_cancel.clone();
+        self.sync_dialog = Some(SyncDialog::Transferring(receive, message.into()));
+        thread::spawn(move || {
+            let result = plan(&cancel).and_then(|plan| plan.apply(&cancel, |index, total, path| {
+                let _ = send.send(SyncUpdate::Progress(format!("{index}/{total}  {}", path.display())));
+            }));
+            let _ = send.send(SyncUpdate::Finished(result));
+        });
+    }
+
+    fn refresh_sync_profiles(&mut self) {
+        match crate::sync::list_profiles() {
+            Ok(profiles) => {
+                self.sync_profiles = profiles;
+                self.sync_profile_index = self.sync_profile_index.min(self.sync_profiles.len().saturating_sub(1));
+            }
+            Err(error) => self.sync_profile_message = format!("{error:#}"),
+        }
+    }
+
+    fn profile_feedback(&mut self, result: anyhow::Result<()>, success: &str) {
+        self.sync_profile_message = match result {
+            Ok(()) => success.into(),
+            Err(error) => format!("{error:#}"),
+        };
+        self.refresh_sync_profiles();
+    }
+
+    fn handle_sync_profiles_key(&mut self, key: KeyEvent) {
+        let selected = self.sync_profiles.get(self.sync_profile_index).cloned();
+        match (key.code, selected) {
+            (KeyCode::Esc, _) => self.healer.screen = HealerScreen::Menu,
+            (KeyCode::Up | KeyCode::Char('k'), _) => self.sync_profile_index = self.sync_profile_index.saturating_sub(1),
+            (KeyCode::Down | KeyCode::Char('j'), _) => {
+                self.sync_profile_index = (self.sync_profile_index + 1).min(self.sync_profiles.len().saturating_sub(1));
+            }
+            (KeyCode::Char('n'), _) => {
+                self.input_clear();
+                self.sync_profile_message.clear();
+                self.input_mode = InputMode::SyncProfileName;
+            }
+            (KeyCode::Char('e'), Some((name, profile))) => {
+                let folder = match &profile.source {
+                    crate::sync::Source::Folder(folder) => Some(folder.clone()),
+                    crate::sync::Source::Library => None,
+                };
+                self.sync_profile_draft = Some((name, Some(profile)));
+                self.open_sync_source_picker(folder);
+            }
+            (KeyCode::Enter, Some((name, profile))) if self.sync_dialog.is_none() => {
+                self.sync_description = Self::sync_description(&profile.source, profile.phone.is_some());
+                self.start_sync_preview(move |cancel| crate::sync::plan_named(&name.into(), profile, cancel));
+            }
+            (KeyCode::Char('d'), Some((name, profile))) => {
+                self.sync_profile_draft = Some((name, Some(profile)));
+                self.input_mode = InputMode::SyncProfileDelete;
+            }
+            (KeyCode::Char('a'), Some((name, mut profile))) => {
+                if !crate::sync::can_auto_sync(&profile) {
+                    self.sync_profile_message = "Sync on connect needs a phone with a stable MTP address.".into();
+                    return;
+                }
+                profile.on_connect = !profile.on_connect;
+                if crate::sync::phone_connected(&profile, &self.mtp_phones) {
+                    self.auto_synced.insert(name.clone());
+                }
+                let status = if profile.on_connect { "Enabled for the next connection." } else { "Sync on connect disabled." };
+                self.profile_feedback(crate::sync::save_profile(&name.into(), &profile, true), status);
+            }
+            _ => {}
+        }
+    }
+
+    fn open_sync_source_picker(&mut self, folder: Option<PathBuf>) {
+        self.open_music_folder_picker();
+        if let Some(picker) = self.dest_browser.as_mut() {
+            #[cfg(unix)]
+            picker.quick_paths.insert(0, ("/".into(), QuickTarget::Directory(PathBuf::from("/"))));
+            picker.navigate_to(folder.filter(|folder| folder.is_dir())
+                .unwrap_or_else(|| self.browser.current_dir.clone()));
+        }
+        self.input_mode = InputMode::SyncProfileSource;
+    }
+
+    fn choose_sync_source(&mut self, source: crate::sync::Source) {
+        self.open_dest_browser(false);
+        self.sync_source = Some(source);
+        self.sync_profile_message.clear();
+    }
+
+    fn handle_sync_profile_input(&mut self, key: KeyEvent) {
+        match (self.input_mode, key.code) {
+            (_, KeyCode::Esc) => {
+                self.sync_profile_draft = None;
+                self.input_mode = InputMode::Normal;
+            }
+            (InputMode::SyncProfileName, KeyCode::Enter) => {
+                let name = self.input_value.trim().to_owned();
+                if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                    || self.sync_profiles.iter().any(|(existing, _)| existing == &name) {
+                    self.sync_profile_message = "Use a unique name with letters, numbers, hyphens or underscores.".into();
+                    return;
+                }
+                self.sync_profile_draft = Some((name, None));
+                self.sync_profile_message.clear();
+                self.open_sync_source_picker(None);
+            }
+            (InputMode::SyncProfileDelete, KeyCode::Enter) => {
+                if let Some((name, _)) = self.sync_profile_draft.take() {
+                    self.profile_feedback(crate::sync::remove_profile(&name), "Profile deleted.");
+                }
+                self.input_mode = InputMode::Normal;
+            }
+            (InputMode::SyncProfileName, _) => self.edit_folder_name(key),
+            _ => {}
+        }
+    }
+
+    fn handle_sync_key(&mut self, key: KeyEvent) {
+        match (key.code, self.sync_dialog.as_ref()) {
+            (KeyCode::Char('t' | 'T'), Some(SyncDialog::Planning(_) | SyncDialog::Transferring(..)))
+                if self.sync_description.ends_with("to phone") => self.sync_cancel.trust_existing(),
+            (KeyCode::Char('h' | 'H'), Some(SyncDialog::Planning(_) | SyncDialog::Transferring(..))) => {
+                self.sync_hidden = true;
+                self.input_mode = InputMode::Normal;
+            }
+            (KeyCode::Esc | KeyCode::Char('c' | 'C'), Some(SyncDialog::Planning(_) | SyncDialog::Transferring(..))) => {
+                self.sync_cancel.stop();
+            }
+            (KeyCode::Esc, _) | (KeyCode::Enter, Some(SyncDialog::Result(_))) => {
+                self.sync_dialog = None;
+                self.sync_hidden = false;
+                self.input_mode = InputMode::Normal;
+            }
+            (KeyCode::Up, Some(SyncDialog::Preview(_))) => {
+                self.sync_scroll = self.sync_scroll.saturating_sub(1);
+            }
+            (KeyCode::Down, Some(SyncDialog::Preview(plan))) => {
+                self.sync_scroll = (self.sync_scroll + 1).min(plan.len().saturating_sub(1));
+            }
+            (KeyCode::Enter, Some(SyncDialog::Preview(_))) => {
+                let Some(SyncDialog::Preview(plan)) = self.sync_dialog.take() else { return; };
+                self.start_sync_transfer("Starting transfer…", move |_| Ok(plan));
+            }
+            _ => {}
+        }
+    }
+
+    fn poll_sync(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let next = match self.sync_dialog.as_mut() {
+            Some(SyncDialog::Planning(worker)) => match worker.try_recv() {
+                Ok(_) if self.sync_cancel.stopped() => Some(SyncDialog::Result("Sync cancelled.".into())),
+                Ok(Ok(plan)) if plan.len() == 0 => Some(SyncDialog::Result("Already up to date.".into())),
+                Ok(Ok(plan)) => Some(SyncDialog::Preview(plan)),
+                Ok(Err(error)) => Some(SyncDialog::Result(format!("Could not plan sync: {error:#}"))),
+                Err(TryRecvError::Disconnected) => Some(SyncDialog::Result("Sync worker stopped.".into())),
+                Err(TryRecvError::Empty) => None,
+            },
+            Some(SyncDialog::Transferring(worker, message)) => loop {
+                match worker.try_recv() {
+                    Ok(SyncUpdate::Progress(progress)) => *message = progress,
+                    Ok(SyncUpdate::Finished(_)) if self.sync_cancel.stopped() => break Some(SyncDialog::Result("Sync cancelled.".into())),
+                    Ok(SyncUpdate::Finished(result)) => break Some(SyncDialog::Result(match result {
+                        Ok(()) => "Sync complete.".into(),
+                        Err(error) => format!("Sync stopped: {error:#}"),
+                    })),
+                    Err(TryRecvError::Disconnected) => break Some(SyncDialog::Result("Sync worker stopped.".into())),
+                    Err(TryRecvError::Empty) => break None,
+                }
+            },
+            _ => None,
+        };
+        if let Some(next) = next {
+            if self.sync_hidden && matches!(next, SyncDialog::Result(_)) {
+                if let SyncDialog::Result(message) = next {
+                    self.notification = Some((format!("Sync of {} — {message}", self.sync_description), 160));
+                }
+                self.sync_dialog = None;
+                self.sync_hidden = false;
+            } else {
+                self.sync_dialog = Some(next);
+            }
         }
     }
 
@@ -3901,7 +4335,6 @@ impl App {
         }
 
         let total_items = source_paths.len();
-        let total_bytes = Self::get_total_size(&source_paths);
         let progress = Arc::clone(&self.file_progress);
         let op_type = "Dropping".to_string();
 
@@ -3910,10 +4343,15 @@ impl App {
             *p = Some(FileOperationProgress {
                 op_type: op_type.clone(),
                 current_file: String::new(),
+                finalizing_file: false,
+                #[cfg(target_os = "linux")]
+                native_cancel: gio::Cancellable::new(),
                 completed_files: 0,
                 total_files: total_items,
                 bytes_copied: 0,
-                total_bytes,
+                total_bytes: 0,
+                sizing: true,
+                transfer_rate: TransferRate::default(),
                 finished: false,
                 error: None,
                 canceled: false,
@@ -3937,6 +4375,11 @@ impl App {
                     return;
                 }
 
+            let total_bytes = Self::get_total_size(&source_paths);
+            if let Some(state) = progress.lock().unwrap().as_mut() {
+                state.prepare_complete(total_bytes);
+            }
+            let mut buffer = vec![0; 64 * 1024];
             let mut completed = 0;
             for path in source_paths {
                 {
@@ -3958,9 +4401,9 @@ impl App {
 
                     let dest_path = dest_dir.join(name);
                     let res = if path.is_file() {
-                        Self::copy_file_with_progress(&path, &dest_path, &progress)
+                        Self::copy_file_with_progress(&path, &dest_path, &progress, &mut buffer)
                     } else if path.is_dir() {
-                        Self::copy_dir_recursive(&path, &dest_path, &progress)
+                        Self::copy_dir_recursive(&path, &dest_path, &progress, &mut buffer)
                     } else {
                         Ok(())
                     };
@@ -3968,7 +4411,9 @@ impl App {
                     if let Err(e) = res {
                         let mut p = progress.lock().unwrap();
                         if let Some(ref mut state) = *p {
-                            state.error = Some(format!("Error on {}: {}", path.display(), e));
+                            if !state.canceled || e.kind() != std::io::ErrorKind::Interrupted {
+                                state.error = Some(format!("Error on {}: {}", path.display(), e));
+                            }
                             state.finished = true;
                         }
                         return;
@@ -4011,11 +4456,11 @@ impl App {
             | InputMode::AddToCollectionList
             | InputMode::Search
             | InputMode::Rename
-            | InputMode::CreateFolder => {
+            | InputMode::CreateFolder | InputMode::SyncProfileName => {
                 self.input_value.push_str(&content);
             }
-            InputMode::CopyPath
-            | InputMode::MovePath | InputMode::AddMusicFolder | InputMode::RemoveLibraryTrack => {
+            InputMode::CopyPath | InputMode::Sync | InputMode::SyncProfileDelete
+            | InputMode::MovePath | InputMode::AddMusicFolder | InputMode::SyncProfileSource | InputMode::RemoveLibraryTrack => {
             }
             InputMode::Normal
             | InputMode::ConfirmDelete
@@ -4036,24 +4481,10 @@ impl App {
     // Lanza la operación de copia/mover en un hilo separado con soporte de resolución de conflictos
     // El hilo worker se bloquea en el Condvar cuando hay un conflicto hasta que el UI thread responda
     fn start_file_operation(&mut self, dest_dir: PathBuf, is_move: bool) {
-        // Deduplicate: if a directory is selected, don't also process its children
-        // individually — copy_dir_recursive handles them. Without this, selecting a folder
-        // and its contents (via toggle_folder_select) would copy everything twice.
-        // Pre-collect dirs with N stat() calls; the filter then only does string prefix checks.
-        let paths: Vec<PathBuf> = {
-            let all: Vec<PathBuf> = if self.screen == AppScreen::Queue && !is_move {
-                self.queue_copy_paths()
-            } else {
-                self.browser.selected_paths.iter().cloned().collect()
-            };
-            let selected_dirs: Vec<PathBuf> = all.iter().filter(|p| p.is_dir()).cloned().collect();
-            if selected_dirs.is_empty() {
-                all
-            } else {
-                all.into_iter()
-                    .filter(|p| !selected_dirs.iter().any(|d| d != p && p.starts_with(d)))
-                    .collect()
-            }
+        let paths: Vec<PathBuf> = if self.screen == AppScreen::Queue && !is_move {
+            self.queue_copy_paths()
+        } else {
+            self.browser.selected_paths.iter().cloned().collect()
         };
         if paths.is_empty() {
             return;
@@ -4068,10 +4499,15 @@ impl App {
             *p = Some(FileOperationProgress {
                 op_type: op_type.clone(),
                 current_file: String::new(),
+                finalizing_file: false,
+                #[cfg(target_os = "linux")]
+                native_cancel: gio::Cancellable::new(),
                 completed_files: 0,
                 total_files: total_items,
                 bytes_copied: 0,
-                total_bytes: 0, // computed in background thread to avoid blocking UI
+                total_bytes: 0,
+                sizing: true,
+                transfer_rate: TransferRate::default(),
                 finished: false,
                 error: None,
                 canceled: false,
@@ -4097,17 +4533,24 @@ impl App {
                     return;
                 }
 
-            // Compute total size here so the main thread is never blocked
-            let total_bytes = Self::get_total_size(&paths);
-            {
-                let mut p = progress.lock().unwrap();
-                if let Some(ref mut state) = *p {
-                    state.total_bytes = total_bytes;
-                }
+            // A selected directory already covers every selected child.
+            let selected_dirs: std::collections::HashSet<_> =
+                paths.iter().filter(|path| path.is_dir()).cloned().collect();
+            let plan: Vec<_> = paths.into_iter()
+                .filter(|path| !path.ancestors().skip(1).any(|parent| selected_dirs.contains(parent)))
+                .map(|path| {
+                    let size = Self::get_path_size(&path);
+                    (path, size)
+                })
+                .collect();
+            if let Some(state) = progress.lock().unwrap().as_mut() {
+                state.total_files = plan.len();
+                state.prepare_complete(plan.iter().map(|(_, size)| size).sum());
             }
 
+            let mut buffer = vec![0; 64 * 1024];
             let mut completed = 0;
-            for path in paths {
+            for (path, prepared_size) in plan {
                 {
                     let p = progress.lock().unwrap();
                     if let Some(ref state) = *p
@@ -4127,9 +4570,20 @@ impl App {
 
                     let dest_path = dest_dir.join(name);
 
-                    // Manejo de conflictos: si ya existe el destino, preguntamos al usuario
+                    let metadata = path.metadata().ok();
+                    let native_copy = if !is_move && metadata.as_ref().is_some_and(|meta| meta.is_file()) {
+                        Self::try_copy_to_mtp(&path, &dest_path, &progress, false)
+                    } else {
+                        None
+                    };
+                    let has_conflict = match &native_copy {
+                        Some(result) => result.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists),
+                        None => dest_path.exists(),
+                    };
+
+                    // Ask before replacing a destination that already exists.
                     let mut skip_file = false;
-                    if dest_path.exists() {
+                    if has_conflict {
                         let (already_skip_all, already_replace_all) = {
                             let p = progress.lock().unwrap();
                             p.as_ref().map(|s| (s.skip_all, s.replace_all)).unwrap_or((false, false))
@@ -4137,7 +4591,7 @@ impl App {
                         if already_skip_all {
                             skip_file = true;
                         } else if !already_replace_all {
-                            let src_size = path.metadata().map(|m| m.len()).unwrap_or(0);
+                            let src_size = metadata.as_ref().map_or(0, |meta| meta.len());
                             let dest_size = dest_path.metadata().map(|m| m.len()).unwrap_or(0);
                             {
                                 let mut p = progress.lock().unwrap();
@@ -4184,40 +4638,42 @@ impl App {
                         let mut p = progress.lock().unwrap();
                         if let Some(ref mut state) = *p {
                             state.completed_files = completed;
+                            state.total_bytes = state.total_bytes.saturating_sub(prepared_size);
                         }
                         continue;
                     }
-                    let file_size = Self::get_total_size(std::slice::from_ref(&path));
-                    let res = if path.is_file() {
+                    let res = if let Some(result) = native_copy.filter(|_| !has_conflict) {
+                        result
+                    } else if metadata.as_ref().is_some_and(|metadata| metadata.is_file()) {
                         if is_move {
                             // Intentamos rename primero (atómico en mismo FS), si falla copiamos y borramos
                             std::fs::rename(&path, &dest_path).map(|_| {
                                 let mut p = progress.lock().unwrap();
                                 if let Some(ref mut state) = *p {
-                                    state.bytes_copied += file_size;
+                                    state.bytes_copied += prepared_size;
                                 }
                             }).or_else(|_| {
-                                Self::copy_file_with_progress(&path, &dest_path, &progress).and_then(|_| {
+                                Self::copy_file_with_progress(&path, &dest_path, &progress, &mut buffer).and_then(|_| {
                                     std::fs::remove_file(&path)
                                 })
                             })
                         } else {
-                            Self::copy_file_with_progress(&path, &dest_path, &progress)
+                            Self::copy_file_with_progress(&path, &dest_path, &progress, &mut buffer)
                         }
-                    } else if path.is_dir() {
+                    } else if metadata.is_some_and(|metadata| metadata.is_dir()) {
                         if is_move {
                             std::fs::rename(&path, &dest_path).map(|_| {
                                 let mut p = progress.lock().unwrap();
                                 if let Some(ref mut state) = *p {
-                                    state.bytes_copied += file_size;
+                                    state.bytes_copied += prepared_size;
                                 }
                             }).or_else(|_| {
-                                Self::copy_dir_recursive(&path, &dest_path, &progress).and_then(|_| {
+                                Self::copy_dir_recursive(&path, &dest_path, &progress, &mut buffer).and_then(|_| {
                                     std::fs::remove_dir_all(&path)
                                 })
                             })
                         } else {
-                            Self::copy_dir_recursive(&path, &dest_path, &progress)
+                            Self::copy_dir_recursive(&path, &dest_path, &progress, &mut buffer)
                         }
                     } else {
                         Ok(())
@@ -4226,7 +4682,9 @@ impl App {
                     if let Err(e) = res {
                         let mut p = progress.lock().unwrap();
                         if let Some(ref mut state) = *p {
-                            state.error = Some(format!("Error on {}: {}", path.display(), e));
+                            if !state.canceled || e.kind() != std::io::ErrorKind::Interrupted {
+                                state.error = Some(format!("Error on {}: {}", path.display(), e));
+                            }
                             state.finished = true;
                         }
                         return;
@@ -4251,7 +4709,12 @@ impl App {
         });
     }
 
-    pub fn copy_dir_recursive(src: &Path, dst: &Path, progress: &Arc<Mutex<Option<FileOperationProgress>>>) -> std::io::Result<()> {
+    fn copy_dir_recursive(
+        src: &Path,
+        dst: &Path,
+        progress: &Arc<Mutex<Option<FileOperationProgress>>>,
+        buffer: &mut [u8],
+    ) -> std::io::Result<()> {
         {
             if let Some(ref state) = *progress.lock().unwrap()
                 && state.canceled {
@@ -4272,10 +4735,11 @@ impl App {
                     }
             }
 
-            if entry_path.is_dir() {
-                Self::copy_dir_recursive(&entry_path, &dest_path, progress)?;
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() || (file_type.is_symlink() && entry_path.is_dir()) {
+                Self::copy_dir_recursive(&entry_path, &dest_path, progress, buffer)?;
             } else {
-                Self::copy_file_with_progress(&entry_path, &dest_path, progress)?;
+                Self::copy_file_with_progress(&entry_path, &dest_path, progress, buffer)?;
             }
         }
         Ok(())
@@ -4286,13 +4750,20 @@ impl App {
         src: &Path,
         dest: &Path,
         progress: &Arc<Mutex<Option<FileOperationProgress>>>,
+        buffer: &mut [u8],
     ) -> std::io::Result<()> {
         use std::fs::File;
         use std::io::{Read, Write};
 
+        if let Some(state) = progress.lock().unwrap().as_mut() {
+            state.current_file = src.file_name().unwrap_or(src.as_os_str()).to_string_lossy().into_owned();
+        }
+        if let Some(result) = Self::try_copy_to_mtp(src, dest, progress, true) {
+            return result;
+        }
+
         let mut src_file = File::open(src)?;
         let mut dest_file = File::create(dest)?;
-        let mut buffer = vec![0; 64 * 1024];
 
         loop {
             {
@@ -4303,7 +4774,7 @@ impl App {
                     }
             }
 
-            let bytes_read = src_file.read(&mut buffer)?;
+            let bytes_read = src_file.read(buffer)?;
             if bytes_read == 0 {
                 break;
             }
@@ -4316,38 +4787,95 @@ impl App {
                 }
             }
         }
+        if let Some(state) = progress.lock().unwrap().as_mut() {
+            state.finalizing_file = true;
+        }
+        // Closing the destination can block while GVfs finishes sending it.
+        drop(dest_file);
+        if let Some(state) = progress.lock().unwrap().as_mut() {
+            state.finalizing_file = false;
+        }
         Ok(())
     }
 
-    fn get_total_size(paths: &[PathBuf]) -> u64 {
-        let mut total = 0;
-        for path in paths {
-            if path.is_file() {
-                if let Ok(meta) = std::fs::metadata(path) {
-                    total += meta.len();
-                }
-            } else if path.is_dir() {
-                total += Self::get_dir_size(path);
-            }
+    #[cfg(target_os = "linux")]
+    fn try_copy_to_mtp(
+        src: &Path,
+        dest: &Path,
+        progress: &Arc<Mutex<Option<FileOperationProgress>>>,
+        overwrite: bool,
+    ) -> Option<std::io::Result<()>> {
+        use gio::prelude::FileExt;
+
+        if src.starts_with(crate::mtp::mount_dir()) {
+            return None;
         }
-        total
+        let uri = crate::mtp::destination_uri(dest)?;
+        let mut flags = gio::FileCopyFlags::TARGET_DEFAULT_PERMS;
+        flags.set(gio::FileCopyFlags::OVERWRITE, overwrite);
+        let cancellable = progress.lock().unwrap().as_ref().map(|state| state.native_cancel.clone());
+        let mut reported = 0;
+        let mut on_progress = |current: i64, total: i64| {
+            if let Some(state) = progress.lock().unwrap().as_mut() {
+                if current > reported {
+                    state.bytes_copied += (current - reported) as u64;
+                    reported = current;
+                }
+                state.finalizing_file = total > 0 && current >= total;
+            }
+        };
+
+        let result = gio::File::for_path(src).copy(
+            &gio::File::for_uri(&uri),
+            flags,
+            cancellable.as_ref(),
+            Some(&mut on_progress),
+        );
+
+        if let Some(state) = progress.lock().unwrap().as_mut() {
+            state.finalizing_file = false;
+        }
+        Some(result.map_err(|error| {
+            let kind = if error.matches(gio::IOErrorEnum::Cancelled) {
+                std::io::ErrorKind::Interrupted
+            } else if error.matches(gio::IOErrorEnum::Exists) {
+                std::io::ErrorKind::AlreadyExists
+            } else {
+                std::io::ErrorKind::Other
+            };
+            std::io::Error::new(kind, error)
+        }))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn try_copy_to_mtp(
+        _src: &Path,
+        _dest: &Path,
+        _progress: &Arc<Mutex<Option<FileOperationProgress>>>,
+        _overwrite: bool,
+    ) -> Option<std::io::Result<()>> {
+        None
+    }
+
+    fn get_total_size(paths: &[PathBuf]) -> u64 {
+        paths.iter().map(|path| Self::get_path_size(path)).sum()
+    }
+
+    fn get_path_size(path: &Path) -> u64 {
+        match path.metadata() {
+            Ok(metadata) if metadata.is_file() => metadata.len(),
+            Ok(metadata) if metadata.is_dir() => Self::get_dir_size(path),
+            _ => 0,
+        }
     }
 
     fn get_dir_size(dir: &Path) -> u64 {
-        let mut total = 0;
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    if let Ok(meta) = std::fs::metadata(&path) {
-                        total += meta.len();
-                    }
-                } else if path.is_dir() {
-                    total += Self::get_dir_size(&path);
-                }
-            }
-        }
-        total
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| Self::get_path_size(&entry.path()))
+            .sum()
     }
 
     fn navigate_page_up(&mut self) {
@@ -4572,7 +5100,6 @@ impl App {
                 self.sync_queue_selection();
             }
             KeyCode::Char('5') => {}
-            KeyCode::Char('?') => { self.show_help = true; self.help_scroll = 0; }
             KeyCode::Tab | KeyCode::BackTab => {
                 self.library.focused_panel = match self.library.focused_panel {
                     LibraryPanel::Playlists => LibraryPanel::Tracks,
@@ -5411,6 +5938,7 @@ impl App {
     fn handle_healer_key(&mut self, key: KeyEvent) {
         match self.healer.screen {
             HealerScreen::Menu     => self.handle_healer_menu_key(key),
+            HealerScreen::SyncProfiles => self.handle_sync_profiles_key(key),
             HealerScreen::Scanning => self.handle_healer_scanning_key(key),
             HealerScreen::Report   => self.handle_healer_report_key(key),
             HealerScreen::FileList => self.handle_healer_list_key(key),
@@ -5421,6 +5949,10 @@ impl App {
 
     fn handle_healer_menu_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('y') => {
+                self.refresh_sync_profiles();
+                self.healer.screen = HealerScreen::SyncProfiles;
+            }
             KeyCode::Char('1') | KeyCode::Esc => {
                 self.screen = AppScreen::Browser;
             }
@@ -5784,6 +6316,143 @@ mod tests {
         let (command_tx, rx) = channel();
         app.audio = AudioEngine { command_tx, shared_state: Arc::new(Mutex::new(snapshot)) };
         rx
+    }
+
+    #[test]
+    fn healer_sync_profiles_manage_saved_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let (tx, _rx) = channel();
+        let mut app = App::new(tx, Some(root.path().into()), None);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('6')));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.healer.screen, HealerScreen::SyncProfiles);
+        app.handle_key(key(KeyCode::Char('n')));
+        app.input_value = format!("stash-profile-test-{}", std::process::id());
+        app.handle_key(key(KeyCode::Enter));
+        let picker = app.dest_browser.as_mut().unwrap();
+        picker.current_dir = root.path().to_owned();
+        picker.dir_index = 0;
+        picker.loading = false;
+        app.handle_key(key(KeyCode::Enter));
+        app.dest_browser.as_mut().unwrap().current_dir = destination.clone();
+        app.confirm_transfer_destination();
+        let name = format!("stash-profile-test-{}", std::process::id());
+        app.sync_profile_index = app.sync_profiles.iter().position(|(profile_name, _)| profile_name == &name).unwrap();
+        assert_eq!(app.sync_profiles[app.sync_profile_index].1.destination, destination);
+        app.handle_key(key(KeyCode::Char('e')));
+        app.handle_key(key(KeyCode::Char('L')));
+        app.dest_browser.as_mut().unwrap().current_dir = destination;
+        app.confirm_transfer_destination();
+        assert!(matches!(app.sync_profiles[app.sync_profile_index].1.source, crate::sync::Source::Library));
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.sync_profiles.iter().any(|(profile_name, _)| profile_name == &name));
+    }
+
+    #[test]
+    fn sync_progress_can_hide_reopen_and_cancel() {
+        let (tx, _rx) = channel();
+        let mut app = App::new(tx, None, None);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let (_worker, updates) = channel();
+        app.sync_dialog = Some(SyncDialog::Transferring(updates, "2/5".into()));
+        app.input_mode = InputMode::Sync;
+        app.sync_description = "music library to phone";
+        app.handle_key(key(KeyCode::Char('t')));
+        assert!(app.sync_cancel.trusts_existing());
+        app.handle_key(key(KeyCode::Char('h')));
+        assert!(app.sync_hidden);
+        assert_eq!(app.input_mode, InputMode::Normal);
+        app.handle_key(key(KeyCode::F(8)));
+        assert!(!app.sync_hidden);
+        assert_eq!(app.input_mode, InputMode::Sync);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.sync_cancel.stopped());
+    }
+
+    #[test]
+    fn interactive_sync_previews_before_copying() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(source.join("song.mp3"), b"music").unwrap();
+        std::fs::write(destination.join("extra.mp3"), b"keep").unwrap();
+        let (tx, _rx) = channel();
+        let mut app = App::new(tx, Some(source), None);
+        app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+        assert!(matches!(app.sync_source, Some(crate::sync::Source::Folder(_))));
+        app.dest_browser.as_mut().unwrap().current_dir = destination.clone();
+        app.confirm_transfer_destination();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while matches!(app.sync_dialog, Some(SyncDialog::Planning(_))) {
+            assert!(std::time::Instant::now() < deadline);
+            app.poll_sync();
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(matches!(app.sync_dialog, Some(SyncDialog::Preview(ref plan)) if plan.len() == 1));
+        assert!(!destination.join("song.mp3").exists());
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        while matches!(app.sync_dialog, Some(SyncDialog::Transferring(..))) {
+            assert!(std::time::Instant::now() < deadline);
+            app.poll_sync();
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read(destination.join("song.mp3")).unwrap(), b"music");
+        assert_eq!(std::fs::read(destination.join("extra.mp3")).unwrap(), b"keep");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.screen = AppScreen::Library;
+        app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+        assert!(matches!(app.sync_source, Some(crate::sync::Source::Library)));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.sync_source.is_none());
+    }
+
+    #[test]
+    fn transfer_rate_excludes_time_spent_at_conflict_prompt() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let mut rate = TransferRate::default();
+        rate.update(start, 0, false);
+        rate.update(start + Duration::from_millis(500), 500, false);
+        assert_eq!(rate.bytes_per_second, None);
+
+        rate.update(start + Duration::from_secs(1), 1_000, false);
+        assert_eq!(rate.bytes_per_second, Some(1_000.0));
+        rate.update(start + Duration::from_secs(2), 1_000, true);
+        rate.update(start + Duration::from_secs(30), 1_000, false);
+        rate.update(start + Duration::from_secs(31), 2_000, false);
+        assert_eq!(rate.bytes_per_second, Some(1_000.0));
+    }
+
+    #[test]
+    fn mtp_picker_lists_unmounted_phone_and_opens_its_mount() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("phone");
+        std::fs::create_dir(&path).unwrap();
+        let mut picker = DestBrowserState::new(root.path().into(), Vec::new(), false, true);
+        let (tx, rx) = channel();
+        picker.phone_scan = Some(rx);
+        tx.send(vec![crate::mtp::Phone {
+            name: "Test phone".to_owned(),
+            uri: "mtp://Test_Phone/".to_owned(),
+        }]).unwrap();
+        picker.poll_phones();
+        assert!(matches!(&picker.quick_paths[0], (name, QuickTarget::Phone(uri))
+            if name == "Test phone" && uri == "mtp://Test_Phone/"));
+
+        let (tx, rx) = channel();
+        picker.phone_mount = Some(rx);
+        tx.send(Ok(path.clone())).unwrap();
+        picker.poll_phones();
+        assert_eq!(picker.current_dir, path);
+        assert_eq!(picker.focus, DestBrowserFocus::Dirs);
+        assert!(matches!(&picker.quick_paths[0].1, QuickTarget::Directory(mount) if *mount == path));
     }
 
     #[test]

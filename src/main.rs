@@ -4,6 +4,8 @@ mod app;
 mod artwork;
 mod audio;
 mod automount;
+mod mtp;
+mod sync;
 mod browser;
 mod collections;
 mod config;
@@ -55,6 +57,18 @@ fn shared_player_client() -> bool {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--version" | "-V") => {
+            println!("stash {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("sync") => {
+            sync::run(args.collect())?;
+            return Ok(());
+        }
+        _ => {}
+    }
     #[cfg(target_os = "linux")]
     let _instance_guard = {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")

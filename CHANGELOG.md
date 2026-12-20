@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.7 — 2026-12-19
+
+- Manage saved sync profiles from Healer and enable sync on connect for Android phones with stable MTP addresses.
+- Open sync directly from Browser or Library with Shift+S, and browse for source and destination folders.
+- See the current file and progress while syncing. Hide the popup, reopen it with F8, or cancel the transfer.
+- Reuse verified file matches across runs. On Linux, batch Android MTP metadata and offer optional quick matching by filename and size for existing phone copies.
+- Press ? to see shortcuts for the current screen.
+- Add saved one-way sync profiles for folders and music libraries, with previews and Linux MTP destinations.
+
+## 1.0.6 — 2026-12-13
+
+- Discover and mount Android phones from the copy and move picker on Linux.
+- Upload files to Android phones through native GIO and show progress while each file finishes.
+- Show transfer speed and estimated time remaining during file operations.
+- Reduce repeated filesystem checks and reuse the transfer buffer during batch copies.
+
 ## 1.0.5 — 2026-12-12
 
 - Use Shift+Space in the Browser to select the files directly inside the highlighted folder or the highlighted file’s folder.
