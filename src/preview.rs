@@ -122,6 +122,10 @@ pub struct VinylClock {
 }
 
 impl VinylClock {
+    pub fn elapsed(&self) -> Duration {
+        self.elapsed
+    }
+
     pub fn update(&mut self, now: Instant, playing: bool) {
         if self.playing
             && let Some(last) = self.last_update

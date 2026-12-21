@@ -14,6 +14,65 @@ use crate::models::{PlaybackStatus, RepeatMode, VisualizerMode};
 use crate::search::{matches_image_extension, matches_text_extension};
 use image::GenericImageView;
 use std::path::PathBuf;
+use std::time::Duration;
+
+const CASSETTE_WIDTH: u16 = 15;
+const CASSETTE_HEIGHT: u16 = 3;
+const INTRO_LOGO: [&str; 2] = [
+    "█▀▀ ▀█▀ ▄▀█ █▀▀ █ █",
+    "▄██  █  █▀█ ▄██ █▀█",
+];
+
+fn cassette_spoke(elapsed: Duration) -> &'static str {
+    let spokes = ["-", "\\", "|", "/"];
+    spokes[(elapsed.as_millis() / 125 % spokes.len() as u128) as usize]
+}
+
+fn cassette_lines(elapsed: Duration) -> [Line<'static>; CASSETTE_HEIGHT as usize] {
+    let spoke = cassette_spoke(elapsed);
+    [
+        Line::from(".-------------."),
+        Line::from(format!("| ({spoke})=====({spoke}) |")),
+        Line::from(r"'___/_____\___'"),
+    ]
+}
+
+pub fn render_intro(f: &mut Frame, theme: crate::theme::Theme, elapsed: Duration) {
+    let area = f.size();
+    let title_style = Style::default().add_modifier(Modifier::BOLD);
+    let mut lines: Vec<_> = if area.width as usize >= INTRO_LOGO[0].width() && area.height >= 2 {
+        INTRO_LOGO
+            .into_iter()
+            .zip([theme.accent, theme.accent_alt])
+            .map(|(row, color)| Line::styled(row, title_style.fg(color)))
+            .collect()
+    } else {
+        vec![Line::styled("STASH", title_style.fg(theme.accent))]
+    };
+    let remaining = area.height.saturating_sub(lines.len() as u16);
+    let cassette_style = Style::default().fg(theme.accent);
+    if area.width >= 41 && remaining >= 10 {
+        let spoke = cassette_spoke(elapsed);
+        lines.extend([
+            Line::default(),
+            Line::styled(".---------------------------------------.", cassette_style),
+            Line::styled("|  .---------------------------------.  |", cassette_style),
+            Line::styled("|  |    .-----.           .-----.    |  |", cassette_style),
+            Line::styled(format!("|  |    | ({spoke}) |===========| ({spoke}) |    |  |"), cassette_style),
+            Line::styled("|  |    '-----'           '-----'    |  |", cassette_style),
+            Line::styled("|  '---------------------------------'  |", cassette_style),
+            Line::styled(r"|      /                         \      |", cassette_style),
+            Line::styled(r"|  o  /      o           o        \  o  |", cassette_style),
+            Line::styled("'----'-----------------------------'----'", cassette_style),
+        ]);
+    } else if area.width >= CASSETTE_WIDTH && remaining > CASSETTE_HEIGHT {
+        lines.push(Line::default());
+        lines.extend(cassette_lines(elapsed).map(|line| line.style(cassette_style)));
+    }
+    let height = area.height.min(lines.len() as u16);
+    let top = area.y + (area.height - height) / 2;
+    f.render_widget(Paragraph::new(lines).centered(), Rect::new(area.x, top, area.width, height));
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TimedLyricLine {
@@ -926,6 +985,17 @@ pub fn render(f: &mut Frame, app: &mut App) {
 
     if show_player_and_vis {
         let audio_state = app.audio.shared_state.lock().unwrap().clone();
+        let theme = crate::theme::current();
+        let player_block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.muted))
+            .title(if app.screen == AppScreen::Queue { " Audio Player · e Equalizer " } else { " Audio Player " });
+        let mut text_area = player_block.inner(chunks[2]);
+        let cassette_area = (text_area.width >= 64 && text_area.height >= CASSETTE_HEIGHT).then(|| {
+            text_area.width -= CASSETTE_WIDTH + 2;
+            Rect::new(text_area.right() + 1, text_area.y, CASSETTE_WIDTH, CASSETTE_HEIGHT)
+        });
 
         let now_playing_title = if let Some(ref radio) = audio_state.radio {
             match radio.songs.first() {
@@ -958,7 +1028,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
         } else {
             0.0
         };
-        let bar_width = chunks[2].width.saturating_sub(40) as usize;
+        let bar_width = text_area.width.saturating_sub(38) as usize;
         let filled_width = (progress_percentage * bar_width as f32) as usize;
         let progress_bar_str = format!(
             "[{}{}]",
@@ -1012,14 +1082,19 @@ pub fn render(f: &mut Frame, app: &mut App) {
             render_visualizer(f, vis_area, &audio_state, app.config.visualizer_mode, app.config.visualizer_decay, false);
         }
 
-        let player_widget = Paragraph::new(player_text).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(crate::theme::current().muted))
-                .title(if app.screen == AppScreen::Queue { " Audio Player · e Equalizer " } else { " Audio Player " }),
-        );
-        f.render_widget(player_widget, chunks[2]);
+        f.render_widget(player_block, chunks[2]);
+        f.render_widget(Paragraph::new(player_text), text_area);
+        if let Some(area) = cassette_area {
+            let elapsed = match audio_state.status {
+                PlaybackStatus::Stopped => Duration::ZERO,
+                _ => app.vinyl_clock.elapsed(),
+            };
+            let color = if playing { theme.accent } else { theme.muted };
+            let cassette = Paragraph::new(cassette_lines(elapsed).to_vec())
+                .centered()
+                .style(Style::default().fg(color));
+            f.render_widget(cassette, area);
+        }
     }
 
     let theme = crate::theme::current();
@@ -2655,7 +2730,7 @@ fn help_lines(screen: AppScreen) -> Vec<Line<'static>> {
             Line::from(vec![k("  s                 "), d("Stop playback")]),
             Line::from(vec![k("  Shift+← / →       "), d("Seek −5 / +5 seconds")]),
             Line::from(vec![k("  H / L             "), d("Seek −5 / +5 seconds (Vim style)")]),
-            Line::from(vec![k("  + / -             "), d("Volume up / down")]),
+            Line::from(vec![k("  + / -             "), d("Volume up / down by 2%")]),
             Line::from(vec![k("  r                 "), d("Cycle Repeat: Off → All → One")]),
             Line::from(vec![k("  z                 "), d("Toggle Shuffle")]),
             Line::from(h("Player")),

@@ -2006,26 +2006,8 @@ impl App {
                 self.audio.stop();
                 self.queue.current_index = None;
             }
-            KeyCode::Char('+') | KeyCode::Char('=') => {
-                let current_vol = {
-                    let state = self.audio.shared_state.lock().unwrap();
-                    state.volume
-                };
-                let new_vol = current_vol.saturating_add(5).min(100);
-                self.audio.set_volume(new_vol);
-                self.config.default_volume = new_vol;
-                let _ = self.config.save();
-            }
-            KeyCode::Char('-') => {
-                let current_vol = {
-                    let state = self.audio.shared_state.lock().unwrap();
-                    state.volume
-                };
-                let new_vol = current_vol.saturating_sub(5);
-                self.audio.set_volume(new_vol);
-                self.config.default_volume = new_vol;
-                let _ = self.config.save();
-            }
+            KeyCode::Char('+' | '=') => self.adjust_volume(crate::shortcuts::VOLUME_STEP),
+            KeyCode::Char('-') => self.adjust_volume(-crate::shortcuts::VOLUME_STEP),
             KeyCode::Char('r') => {
                 let new_repeat = {
                     let mut state = self.audio.shared_state.lock().unwrap();
@@ -3780,6 +3762,14 @@ impl App {
         matches!(self.screen, AppScreen::Queue | AppScreen::Radio | AppScreen::Podcasts)
     }
 
+    fn adjust_volume(&mut self, delta: i32) {
+        let volume = self.audio.shared_state.lock().unwrap().volume;
+        let volume = (volume as i32 + delta).clamp(0, 100) as u32;
+        self.audio.set_volume(volume);
+        self.config.default_volume = volume;
+        let _ = self.config.save();
+    }
+
     fn handle_shared_playback_key(&mut self, key: KeyEvent) -> bool {
         use crate::shortcuts::{playback_action, PlaybackAction};
         let Some(action) = playback_action(key) else {
@@ -3807,12 +3797,7 @@ impl App {
             }
             PlaybackAction::Next => self.step_playback(1),
             PlaybackAction::Previous => self.step_playback(-1),
-            PlaybackAction::Volume(delta) => {
-                let volume = self.audio.shared_state.lock().unwrap().volume;
-                let volume = (volume as i32 + delta).clamp(0, 100) as u32;
-                self.audio.set_volume(volume); self.config.default_volume = volume;
-                let _ = self.config.save();
-            }
+            PlaybackAction::Volume(delta) => self.adjust_volume(delta),
             PlaybackAction::Seek(seconds) => {
                 if self.radio_tuned() { self.notification = Some(("Live radio cannot seek".into(), 40)); }
                 else { self.seek_relative(seconds); }
@@ -5358,20 +5343,8 @@ impl App {
                     if let Some(p) = self.prev_search_result() { self.audio.play(p); self.sync_queue_selection(); }
                 } else if let Some(p) = self.queue.prev(shuffle) { self.audio.play(p); self.sync_queue_selection(); }
             }
-            KeyCode::Char('+') | KeyCode::Char('=') => {
-                let v = { let s = self.audio.shared_state.lock().unwrap(); s.volume };
-                let nv = v.saturating_add(5).min(100);
-                self.audio.set_volume(nv);
-                self.config.default_volume = nv;
-                let _ = self.config.save();
-            }
-            KeyCode::Char('-') => {
-                let v = { let s = self.audio.shared_state.lock().unwrap(); s.volume };
-                let nv = v.saturating_sub(5);
-                self.audio.set_volume(nv);
-                self.config.default_volume = nv;
-                let _ = self.config.save();
-            }
+            KeyCode::Char('+' | '=') => self.adjust_volume(crate::shortcuts::VOLUME_STEP),
+            KeyCode::Char('-') => self.adjust_volume(-crate::shortcuts::VOLUME_STEP),
             KeyCode::Char('r') => {
                 let nr = {
                     let mut s = self.audio.shared_state.lock().unwrap();

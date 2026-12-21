@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.8 — 2026-12-21
+
+- Adjust volume in 2-percentage-point steps with `+`, `=`, and `-`.
+- Show a skippable startup screen with a block-letter STASH logo in the active SpectrumOS accent colors and an animated ASCII cassette.
+- Spin cassette reels beside the audio player text in Player, Radio, and Podcasts. The reels freeze when playback is paused, and the cassette hides in narrow terminals.
+
 ## 1.0.7 — 2026-12-19
 
 - Manage saved sync profiles from Healer and enable sync on connect for Android phones with stable MTP addresses.

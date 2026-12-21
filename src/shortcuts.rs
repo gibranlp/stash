@@ -1,6 +1,8 @@
 //! Shared playback bindings for Player, Radio and Podcasts.
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+pub const VOLUME_STEP: i32 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PlaybackAction {
     Toggle,
@@ -28,8 +30,8 @@ pub fn playback_action(key: KeyEvent) -> Option<PlaybackAction> {
         KeyCode::Char('s') => Stop,
         KeyCode::Char('n') => Next,
         KeyCode::Char('b') => Previous,
-        KeyCode::Char('+' | '=') => Volume(5),
-        KeyCode::Char('-') => Volume(-5),
+        KeyCode::Char('+' | '=') => Volume(VOLUME_STEP),
+        KeyCode::Char('-') => Volume(-VOLUME_STEP),
         KeyCode::Char('H') => Seek(-5),
         KeyCode::Char('L') => Seek(5),
         KeyCode::Left if key.modifiers.contains(KeyModifiers::SHIFT) => Seek(-5),
@@ -54,6 +56,9 @@ mod tests {
             ('n', PlaybackAction::Next),
             ('b', PlaybackAction::Previous),
             ('r', PlaybackAction::Repeat),
+            ('+', PlaybackAction::Volume(2)),
+            ('=', PlaybackAction::Volume(2)),
+            ('-', PlaybackAction::Volume(-2)),
             ('[', PlaybackAction::Decay(-0.02)),
             (']', PlaybackAction::Decay(0.02)),
         ] {

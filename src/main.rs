@@ -207,6 +207,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Present one complete animation frame per 60 Hz deadline. The worker
     // prepares the following frame in parallel; input never changes the cadence.
     let mut next_player_frame = Instant::now();
+    let mut intro_started = Some(next_player_frame);
     while !app.should_quit {
         #[cfg(target_os = "linux")]
         if let Some(server)=&ipc_server { server.poll(&mut app); }
@@ -233,11 +234,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Duration::from_millis(33)
         };
         if let Ok(event) = rx.recv_timeout(wait) {
-            app.handle_event(event);
-            for e in rx.try_iter().take(255) {
-                app.handle_event(e);
+            for event in std::iter::once(event).chain(rx.try_iter().take(255)) {
+                if matches!(event, events::Event::Key(_) | events::Event::Paste(_)) {
+                    intro_started = None;
+                }
+                app.handle_event(event);
             }
-        } else if app.audio.shared_state.lock().unwrap().status != models::PlaybackStatus::Playing {
+        } else if intro_started.is_none()
+            && app.audio.shared_state.lock().unwrap().status != models::PlaybackStatus::Playing
+        {
             continue;
         }
         if animated_player {
@@ -252,8 +257,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // Commit image uploads and text changes together. Otherwise a terminal
         // can display a partly replaced image while processing a large frame.
+        let intro_elapsed = intro_started.map(|started| started.elapsed());
+        if intro_elapsed.is_some_and(|elapsed| elapsed >= Duration::from_millis(850)) {
+            intro_started = None;
+        }
         execute!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
-        let draw_result = terminal.draw(|f| ui::render(f, &mut app)).map(|_| ());
+        let draw_result = terminal.draw(|f| {
+            if let Some((_, elapsed)) = intro_started.zip(intro_elapsed) {
+                ui::render_intro(f, app.theme, elapsed);
+            } else {
+                ui::render(f, &mut app);
+            }
+        }).map(|_| ());
         let end_result = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
         draw_result?;
         end_result?;
