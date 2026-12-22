@@ -606,14 +606,32 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn atomically_replaces_a_running_executable() {
+        use std::io::ErrorKind;
         use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let spawn = |command: &mut Command| {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                match command.spawn() {
+                    // A parallel test's fork can briefly inherit a writable
+                    // descriptor for this fixture before exec closes it.
+                    Err(error)
+                        if error.kind() == ErrorKind::ExecutableFileBusy
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    result => return result.unwrap(),
+                }
+            }
+        };
+
         let dir = tempfile::tempdir().unwrap();
         let installed = dir.path().join("stash");
         std::fs::copy("/bin/sleep", &installed).unwrap();
-        let mut running = std::process::Command::new(&installed)
-            .arg("5")
-            .spawn()
-            .unwrap();
+        let mut running = spawn(Command::new(&installed).arg("5"));
         let bytes = std::fs::read("/bin/true").unwrap();
         let descriptor = release(&bytes);
         let mut staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
@@ -629,12 +647,7 @@ mod tests {
         assert!(running.try_wait().unwrap().is_none());
         running.kill().unwrap();
         running.wait().unwrap();
-        assert!(
-            std::process::Command::new(&installed)
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(spawn(&mut Command::new(&installed)).wait().unwrap().success());
         assert_eq!(
             std::fs::metadata(&installed).unwrap().permissions().mode() & 0o777,
             0o755
