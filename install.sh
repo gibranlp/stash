@@ -69,11 +69,16 @@ TMP=$(mktemp)
 trap 'rm -f "$TMP"' EXIT
 curl -fsSL "$URL" -o "$TMP"
 
-# Copy beside the target, then rename over it, so a running Stash is unaffected.
-$SUDO mkdir -p "$INSTALL_DIR"
-$SUDO cp "$TMP" "${INSTALL_DIR}/${BIN}.new"
-$SUDO chmod 755 "${INSTALL_DIR}/${BIN}.new"
-$SUDO mv -f "${INSTALL_DIR}/${BIN}.new" "${INSTALL_DIR}/${BIN}"
+# Authenticate once. Stage beside the target so renaming it can replace a
+# running executable atomically.
+$SUDO sh -c '
+  set -e
+  mkdir -p "$2"
+  staged=$(mktemp "$2/.$3.XXXXXXXX")
+  trap '\''rm -f "$staged"'\'' EXIT
+  install -m 755 "$1" "$staged"
+  mv -f "$staged" "$2/$3"
+' sh "$TMP" "$INSTALL_DIR" "$BIN"
 
 echo ""
 echo "Installed to ${INSTALL_DIR}/${BIN}"

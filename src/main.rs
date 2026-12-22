@@ -186,7 +186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (tx, rx) = channel();
 
-    events::spawn_event_handler(tx.clone());
+    let stop_terminal_input = events::spawn_event_handler(tx.clone());
 
     let mut app = App::new(tx, initial_path, picker);
     #[cfg(target_os = "linux")]
@@ -194,6 +194,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match ipc::RemoteView::attach(&mut app) {
             Ok(view) => Some(view),
             Err(error) => {
+                stop_terminal_input();
                 disable_raw_mode()?;
                 if keyboard_enhanced {
                     execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags)?;
@@ -273,6 +274,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         draw_result?;
         end_result?;
     }
+
+    // Hand the terminal back before the updater can prompt for a password.
+    stop_terminal_input();
 
     #[cfg(target_os = "linux")]
     let shutdown_result = if remote_view.is_some() {

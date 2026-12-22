@@ -20,12 +20,11 @@ pub enum Event {
     ThemeChanged,
 }
 
-// Aquí arrancamos dos hilos: uno que jala eventos del teclado/paste y otro
-// que manda un Tick cada 50ms pa que la UI se mantenga viva
-pub fn spawn_event_handler(tx: std::sync::mpsc::Sender<Event>) {
+pub fn spawn_event_handler(tx: std::sync::mpsc::Sender<Event>) -> impl FnOnce() {
+    let (stop_input, input_stop) = std::sync::mpsc::channel();
     let input_tx = tx.clone();
-    thread::spawn(move || {
-        loop {
+    let input_thread = thread::spawn(move || {
+        while matches!(input_stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
             if let Ok(has_event) = event::poll(Duration::from_millis(50))
                 && has_event {
                     match event::read() {
@@ -48,7 +47,14 @@ pub fn spawn_event_handler(tx: std::sync::mpsc::Sender<Event>) {
     thread::spawn(move || {
         loop {
             thread::sleep(Duration::from_millis(50));
-            let _ = tick_tx.send(Event::Tick);
+            if tick_tx.send(Event::Tick).is_err() {
+                break;
+            }
         }
     });
+
+    move || {
+        let _ = stop_input.send(());
+        let _ = input_thread.join();
+    }
 }

@@ -386,7 +386,7 @@ fn replace_elevated(staged: &tempfile::NamedTempFile, current_exe: &Path) -> any
         .status()
         .with_context(|| format!("Could not run {tool}"))?;
     if !status.success() {
-        bail!("{tool} did not install the update (wrong password or permission denied)");
+        bail!("{tool} exited with {status}; see the terminal output above for details");
     }
     Ok(())
 }

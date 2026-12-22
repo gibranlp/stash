@@ -5,6 +5,7 @@
 - Adjust volume in 2-percentage-point steps with `+`, `=`, and `-`.
 - Show a skippable startup screen with a block-letter STASH logo in the active SpectrumOS accent colors and an animated ASCII cassette.
 - Spin cassette reels beside the audio player text in Player, Radio, and Podcasts. The reels freeze when playback is paused, and the cassette hides in narrow terminals.
+- Release the terminal before the in-app updater prompts for an administrator password. The standalone installer requests administrator access once per install.
 
 ## 1.0.7 — 2026-12-19
 
